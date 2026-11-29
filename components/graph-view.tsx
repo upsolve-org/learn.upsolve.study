@@ -1099,6 +1099,10 @@ export function GraphView({
 			refreshActivity();
 			setTimeout(() => refreshActivity(), 600);
 		},
+		// A fast import can finish before /api/graph/status ever observes
+		// the run (no leave-the-feed transition fires), so the graph must
+		// ALSO refetch on its own finish — the MinimalHome contract.
+		onFinish: () => setRefreshTick((t) => t + 1),
 	});
 	const { importing, onImportFiles } = notesImport;
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, type ReactElement, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
 import { HostDialog } from "@/components/host-dialog";
 
 /** The 409 extraction_running line (owner phrasing, node interlude):
@@ -169,8 +169,25 @@ export function DeleteNodeDialog({
 		if (!hasItems) {
 			setBusy(false);
 			setFailure(null);
+			deletedNodeIdsRef.current.clear();
+			removedFolderIdsRef.current.clear();
 		}
 	}, [hasItems]);
+
+	// PARTIAL-FAILURE RETRY (2026-11-30): a failure stops the run
+	// mid-batch, so "Try again" used to replay the WHOLE batch — and
+	// every already-deleted node answered 404, hard-failing the retry
+	// on its first step and stranding the rest of the batch forever.
+	// These refs remember what this dialog already killed, so a retry
+	// skips it; a 404 is also read as already gone, covering kills the
+	// client never recorded (a lost response).
+	//
+	// The refs' own set identity carries the memory across the busy
+	// re-render (swapping in a new set on every nodes/folders identity
+	// reset them mid-run). Reset happens on close, through the hasItems
+	// effect above, so the next opening re-arms the top of the batch.
+	const deletedNodeIdsRef = useRef<Set<string>>(new Set());
+	const removedFolderIdsRef = useRef<Set<string>>(new Set());
 
 	// Sequential full deaths — never parallel (the store's revision
 	// counter and the sweep must observe them in order). A failure STOPS
@@ -183,27 +200,39 @@ export function DeleteNodeDialog({
 		setFailure(null);
 		const dead: string[] = [];
 		const removedFolders: string[] = [];
+		const killedNodes = deletedNodeIdsRef.current;
+		const killedFolders = removedFolderIdsRef.current;
 		let revision = 0;
 		try {
 			for (const n of nodes ?? []) {
+				// Killed by an earlier attempt of this dialog — never
+				// re-DELETE it (a 404 would otherwise strand the batch).
+				if (killedNodes.has(n.id)) continue;
 				const res = await fetch(`/api/graph/nodes/${encodeURIComponent(n.id)}`, { method: "DELETE" });
 				const body = (await res.json()) as {
 					error?: string;
 					code?: string;
 					graphRevision?: number;
 				};
-				if (!res.ok) {
+				// A 404 means the node is already gone (a lost response to an
+				// earlier attempt) — carry on, never strand the rest of the
+				// batch.
+				if (!res.ok && res.status !== 404) {
 					setFailure({ code: body.code ?? "error", error: body.error ?? `Delete failed (${res.status})` });
 					setBusy(false);
+					// Already-killed ids stay in the ref for the retry.
 					if (dead.length > 0) onDeleted(dead, revision);
 					return;
 				}
-				dead.push(n.id);
 				revision = body.graphRevision ?? revision;
+				killedNodes.add(n.id);
+				dead.push(n.id);
 			}
 			for (const folder of folders) {
+				if (killedFolders.has(folder.id)) continue;
 				if (!onRemoveFolder) throw new Error("Folder removal is unavailable.");
 				await onRemoveFolder(folder.id);
+				killedFolders.add(folder.id);
 				removedFolders.push(folder.id);
 			}
 			if (removedFolders.length > 0) onFoldersDeleted?.(removedFolders);
