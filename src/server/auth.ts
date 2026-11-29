@@ -68,7 +68,15 @@ export function getAuth(): AuthInstance {
 		},
 		session: { cookieCache: { enabled: true, maxAge: 5 * 60 } },
 		socialProviders: config.googleEnabled
-			? { google: { clientId: process.env.GOOGLE_CLIENT_ID!, clientSecret: process.env.GOOGLE_CLIENT_SECRET! } }
+			? {
+					google: {
+						clientId: process.env.GOOGLE_CLIENT_ID!,
+						clientSecret: process.env.GOOGLE_CLIENT_SECRET!,
+						// Sign-in only: an uninvited visitor must not leave an
+						// orphaned "user" row. Nobody calls requestSignUp yet.
+						disableImplicitSignUp: true,
+					},
+				}
 			: undefined,
 		advanced: { database: { generateId: () => crypto.randomUUID() } },
 		// Makes Set-Cookie work from Server Actions (login/sign-out).

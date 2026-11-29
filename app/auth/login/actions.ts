@@ -52,10 +52,13 @@ export async function googleSignInAction(formData: FormData): Promise<void> {
 	if (!config?.googleEnabled) {
 		redirect(`${LOGIN_PATH}?${new URLSearchParams({ next, error: "oauth" })}`);
 	}
+	// A failed/cancelled Google consent returns here with the generic message
+	// rather than Better Auth's bare error page.
+	const errorCallbackURL = `${LOGIN_PATH}?${new URLSearchParams({ next, error: "oauth" })}`;
 	let url: string | undefined;
 	try {
 		const result = await getAuth().api.signInSocial({
-			body: { provider: "google", callbackURL: next },
+			body: { provider: "google", callbackURL: next, errorCallbackURL },
 			headers: await headers(),
 		});
 		url = result?.url;
