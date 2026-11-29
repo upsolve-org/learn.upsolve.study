@@ -441,10 +441,14 @@ export function useDictation({ append, destination = "primary", disabled = false
 	 *  audio frames captured in the meantime go to BOTH buffers so switching
 	 *  modes never drops the first spoken words. */
 	const localModeRef = useRef<boolean | null>(null);
+	/** Set once the local cap fired stop(): later frames are simply discarded. */
+	const localCapHitRef = useRef(false);
 	const localPcmRef = useRef<(ArrayBuffer | ArrayBufferView)[]>([]);
 	const localPcmBytesRef = useRef(0);
 	const localAbortRef = useRef<AbortController | null>(null);
 	const languageRef = useRef<DictationLanguage | null>(null);
+	/** Latest stop(), for the worklet's onmessage (bound once, before stop exists). */
+	const stopRef = useRef<() => void>(() => {});
 
 	/** Flush into this run's fixed destination. Called exactly once at cleanup; the
 	 *  buffer clears itself so double-cleanup is a no-op. */
@@ -482,6 +486,7 @@ export function useDictation({ append, destination = "primary", disabled = false
 		localPcmRef.current = [];
 		localPcmBytesRef.current = 0;
 		localModeRef.current = null;
+		localCapHitRef.current = false;
 		for (const track of streamRef.current?.getTracks() ?? []) track.stop();
 		streamRef.current = null;
 		sourceRef.current?.disconnect();
@@ -609,6 +614,7 @@ export function useDictation({ append, destination = "primary", disabled = false
 		localPcmRef.current = []; // fresh local batch (no-op in Deepgram mode)
 		localPcmBytesRef.current = 0;
 		localModeRef.current = null;
+		localCapHitRef.current = false;
 		const gen = ++genRef.current;
 		let language: DictationLanguage;
 		try {
@@ -664,6 +670,17 @@ export function useDictation({ append, destination = "primary", disabled = false
 					if (localModeRef.current !== false && localPcmBytesRef.current + frame.byteLength <= MAX_LOCAL_PCM_BYTES) {
 						localPcmRef.current.push(frame);
 						localPcmBytesRef.current += frame.byteLength;
+					}
+					// Local batch has no streaming consumer: at the cap the run
+					// would sit on a dead mic, so end it now and let the single
+					// stop() upload what was captured (once per run).
+					if (
+						localModeRef.current === true &&
+						!localCapHitRef.current &&
+						localPcmBytesRef.current + frame.byteLength > MAX_LOCAL_PCM_BYTES
+					) {
+						localCapHitRef.current = true;
+						stopRef.current();
 					}
 					if (localModeRef.current !== true) {
 						const ws = wsRef.current;
@@ -784,6 +801,8 @@ export function useDictation({ append, destination = "primary", disabled = false
 			cleanup();
 		}
 	}, [cleanup, setPhase]);
+
+	stopRef.current = stop;
 
 	const cancel = useCallback(() => {
 		if (phaseRef.current === "idle") return;
