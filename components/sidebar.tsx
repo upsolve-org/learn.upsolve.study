@@ -6,7 +6,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { MenuShell } from "@/components/menu-shell";
 import { DeleteSessionDialog } from "@/components/delete-session-dialog";
 import type { ChatDeleteMode, ThemeMode } from "@/src/core";
-import { DumbbellIcon, LayersIcon, PanelLeftCloseIcon, PanelLeftOpenIcon, PlusIcon, SearchIcon, SettingsIcon } from "lucide-react";
+import { DumbbellIcon, LayersIcon, PanelLeftCloseIcon, PanelLeftOpenIcon, PlusIcon, SearchIcon, SettingsIcon, XIcon } from "lucide-react";
 import { ActivitySection } from "@/components/activity-dock";
 import { CoverageMenuBlock } from "@/components/extraction-coverage";
 import { LhMark } from "@/components/lh-mark";
@@ -811,9 +811,28 @@ function SessionsSidebar() {
 							}}
 							placeholder="Search…"
 							aria-label="Search sessions"
-							className="h-6 rounded-sm border-border bg-background pl-6 text-xs placeholder:text-muted-foreground/60"
+							className="h-6 rounded-sm border-border bg-background pl-6 pr-6 text-xs placeholder:text-muted-foreground/60"
 						/>
 						<SearchIcon className="pointer-events-none absolute left-1.5 top-1/2 size-3 -translate-y-1/2 text-muted-foreground/70" />
+						{query !== "" && (
+							<button
+								type="button"
+								data-testid="session-search-clear"
+								aria-label="Clear search"
+								onClick={() => {
+									setQuery("");
+									// The list is back to full — a stale walk index
+									// would point at an arbitrary row.
+									setKbdIndex(null);
+									// Back to the box: clearing is usually step one of
+									// a new search, not the end of it.
+									searchRef.current?.focus();
+								}}
+								className="absolute right-1 top-1/2 flex size-4 -translate-y-1/2 items-center justify-center rounded-xs text-muted-foreground/70 transition-colors hover:text-foreground focus-visible:text-foreground"
+							>
+								<XIcon className="size-3" aria-hidden />
+							</button>
+						)}
 					</span>
 					</Hint>
 				</div>
