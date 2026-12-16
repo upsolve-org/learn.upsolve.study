@@ -19,6 +19,10 @@ KillSignal=SIGTERM
 TimeoutStopSec=20
 NoNewPrivileges=yes
 PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
 
 [Install]
 WantedBy=multi-user.target
