@@ -15,12 +15,30 @@
  */
 import { getChat, runningTurn, piTurnResponse, settledTurnResponse, ownerScoped } from "@/src/server";
 
-async function GETHandler(_req: Request, ctx: { params: Promise<{ id: string }> }): Promise<Response> {
+export const dynamic = "force-dynamic";
+
+const CHAT_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const SECURITY_HEADERS = {
+	"Cache-Control": "private, no-store",
+	"X-Content-Type-Options": "nosniff",
+} as const;
+
+async function GETHandler(req: Request, ctx: { params: Promise<{ id: string }> }): Promise<Response> {
 	const { id } = await ctx.params;
-	if (!(await getChat(id))) return Response.json({ error: "Unknown chat" }, { status: 404 });
+	if (!CHAT_ID.test(id)) {
+		return Response.json({ error: "Invalid chat id" }, { status: 400, headers: SECURITY_HEADERS });
+	}
+	if (!(await getChat(id))) {
+		return Response.json({ error: "Unknown chat" }, { status: 404, headers: SECURITY_HEADERS });
+	}
 	const handle = runningTurn(id);
-	if (!handle) return settledTurnResponse(id);
-	return piTurnResponse(handle);
+	if (!handle) {
+		const settled = settledTurnResponse(id);
+		settled.headers.set("X-Content-Type-Options", "nosniff");
+		settled.headers.set("X-Accel-Buffering", "no");
+		return settled;
+	}
+	return piTurnResponse(handle, { signal: req.signal });
 }
 
 // Tenancy: the body runs inside the caller's owner scope.

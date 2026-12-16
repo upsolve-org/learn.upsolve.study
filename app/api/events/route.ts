@@ -10,8 +10,11 @@ import { eventsResponse, ownerScoped } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
-function GETHandler(_request?: Request): Response {
-	return eventsResponse();
+function GETHandler(request?: Request): Response {
+	const response = eventsResponse(request ? { signal: request.signal } : undefined);
+	response.headers.set("X-Content-Type-Options", "nosniff");
+	response.headers.set("X-Accel-Buffering", "no");
+	return response;
 }
 
 // Tenancy: the body runs inside the caller's owner scope.

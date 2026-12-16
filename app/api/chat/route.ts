@@ -1,6 +1,8 @@
 import { handleChatRequest, ownerScoped } from "@/src/server";
 
-async function POSTHandler(req: Request) {
+export const dynamic = "force-dynamic";
+
+async function POSTHandler(req: Request): Promise<Response> {
 	return handleChatRequest(req);
 }
 
