@@ -19,10 +19,11 @@ import { sourceOrganizationStore } from "../store/source-organization.ts";
 import { jobStore } from "../store/jobs.ts";
 import { settingsStore } from "../store/settings.ts";
 import { themeStore } from "../store/themes.ts";
+import { promptOverrides } from "../store/prompt-overrides.ts";
 import { resolveSettings, type EffectiveSettings } from "../core/settings-resolution.ts";
-import { FACTORY_SETTINGS, type UserSettings } from "../core/settings.ts";
+import { FACTORY_SETTINGS, sanitizeUserSettings, type UserSettings } from "../core/settings.ts";
 import { runAsOwner, currentOwnerId } from "../core/owner-scope.ts";
-import type { BlobStore } from "../core/ports.ts";
+import type { BlobStore, PromptOverrideStore } from "../core/ports.ts";
 import { hostedMode } from "../core/hosted.ts";
 import { hasDatabaseUrl } from "./db.ts";
 import { syncCustomProvider } from "./custom-provider.ts";
@@ -34,6 +35,7 @@ export interface Stores {
 	jobStore: typeof jobStore;
 	settingsStore: typeof settingsStore;
 	themeStore: typeof themeStore;
+	promptOverrides: PromptOverrideStore;
 	blobStore: BlobStore;
 }
 
@@ -62,7 +64,7 @@ function storeState(): StoreState {
 	return (g.__lhStoreState ??= {
 		// The first copy to load seeds the fs defaults; they are stateless
 		// (paths resolve per call), so whichever copy wins is equivalent.
-		active: { chatStore, graphStore, sourceOrganizationStore, jobStore, settingsStore, themeStore, blobStore: fsBlobStore },
+		active: { chatStore, graphStore, sourceOrganizationStore, jobStore, settingsStore, themeStore, promptOverrides, blobStore: fsBlobStore },
 		liveProxies: new WeakSet<object>(),
 		settingsByOwner: new Map(),
 		settingsAsync: false,
@@ -88,6 +90,12 @@ function liveStore<K extends keyof Stores>(key: K): Stores[K] {
 		set(_target, prop, value) {
 			return Reflect.set(storeState().active[key] as unknown as Record<PropertyKey, unknown>, prop, value);
 		},
+		defineProperty(_target, prop, descriptor) {
+			return Reflect.defineProperty(storeState().active[key] as object, prop, descriptor);
+		},
+		deleteProperty(_target, prop) {
+			return Reflect.deleteProperty(storeState().active[key] as object, prop);
+		},
 		has(_target, prop) {
 			return prop in (storeState().active[key] as object);
 		},
@@ -111,6 +119,7 @@ export const stores: Stores = {
 	jobStore: liveStore("jobStore"),
 	settingsStore: liveStore("settingsStore"),
 	themeStore: liveStore("themeStore"),
+	promptOverrides: liveStore("promptOverrides"),
 	blobStore: liveStore("blobStore"),
 };
 
@@ -224,6 +233,39 @@ export function cachedSettings(): UserSettings | null {
  *  then calls effectiveSettings() to repopulate from the authoritative read. */
 export function invalidateCachedSettings(): void {
 	storeState().settingsByOwner.delete(settingsCacheKey());
+}
+
+/** Read the active owner's persisted settings record through `stores.settingsStore`. */
+export async function readStoredSettings(): Promise<UserSettings | null> {
+	return await stores.settingsStore.readSettings();
+}
+
+/** Sanitize and persist the active owner's settings record through
+ *  `stores.settingsStore`, returning the sanitized persisted record. */
+export async function writeStoredSettings(raw: unknown): Promise<UserSettings> {
+	const clean = sanitizeUserSettings(raw);
+	if (!clean) throw new Error("settings record must be a JSON object");
+	await stores.settingsStore.writeSettings(clean);
+	// On the default fs adapter, writing over a corrupt settings file can
+	// inject a fail-closed fileAccess block; re-read so callers see what
+	// actually landed on disk.
+	if (storeState().active.settingsStore === settingsStore) {
+		return (await stores.settingsStore.readSettings()) ?? clean;
+	}
+	return clean;
+}
+
+/** Load every stored prompt override for the active owner via `stores.promptOverrides`. */
+export async function readPromptOverridesMap(): Promise<Map<string, string>> {
+	const paths = await stores.promptOverrides.listOverrides();
+	const entries = await Promise.all(
+		paths.map(async (segmentPath) => [segmentPath, await stores.promptOverrides.readOverride(segmentPath)] as const),
+	);
+	const overrides = new Map<string, string>();
+	for (const [segmentPath, text] of entries) {
+		if (text !== null) overrides.set(segmentPath, text);
+	}
+	return overrides;
 }
 
 /** Swap one or more adapters (PR 5 Postgres wiring / tests). Because every

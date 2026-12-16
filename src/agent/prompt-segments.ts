@@ -101,10 +101,15 @@ export function listSourceSegments(agent: PromptAgent): Array<{ path: string; sh
  * text, override text, and effective switch state. `switches` is the
  * settings record's agent.prompts map (absent key = off); enabled =
  * switch on AND the override file exists.
+ *
+ * When `overrides` is supplied (e.g. preloaded asynchronously from
+ * `stores.promptOverrides` in PostgreSQL mode), override text is read from
+ * that map instead of synchronous local disk.
  */
 export function effectivePromptSegments(
 	agent: PromptAgent,
 	switches: Record<string, boolean>,
+	overrides?: ReadonlyMap<string, string | null>,
 ): PromptSegmentInfo[] {
 	return listSourceSegments(agent).map((segment) => {
 		let sourceText: string;
@@ -113,7 +118,9 @@ export function effectivePromptSegments(
 		} catch {
 			sourceText = ""; // source unreadable — the agent loader would crash anyway
 		}
-		const overrideText = readPromptOverride(segment.path);
+		const overrideText = overrides !== undefined
+			? (overrides.get(segment.path) ?? null)
+			: readPromptOverride(segment.path);
 		return {
 			path: segment.path,
 			sourceText,

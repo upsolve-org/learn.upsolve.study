@@ -14,13 +14,22 @@
  * (core/settings-resolution.ts resolveSettings — browser-safe).
  */
 
-import { settingsStore, fileAccessConfigurationError, ownerScoped } from "@/src/server";
+import { fileAccessConfigurationError, ownerScoped, stores } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
-async function GETHandler() {
+const RESPONSE_HEADERS = {
+	"Cache-Control": "private, no-store",
+	"X-Content-Type-Options": "nosniff",
+};
+
+async function GETHandler(_request?: Request) {
 	const fileAccessError = fileAccessConfigurationError();
-	return Response.json({ settings: settingsStore.readSettings(), ...(fileAccessError ? { fileAccessError } : {}) });
+	const settings = await stores.settingsStore.readSettings();
+	return Response.json(
+		{ settings, ...(fileAccessError ? { fileAccessError } : {}) },
+		{ headers: RESPONSE_HEADERS },
+	);
 }
 
 // Tenancy: the body runs inside the caller's owner scope.

@@ -39,18 +39,21 @@ import {
 	effectiveSettings,
 	invalidateCachedSettings,
 	fileAccessConfigurationError,
-	promptOverrides,
-	readSettingsRecord,
 	refreshWorkerRequestAdmission,
-	themeStore,
+	stores,
 	validateChatSettings,
 	validateModelsSettings,
-	writeSettingsRecord,
+	writeStoredSettings,
 	type SettingsBodyResult,
 	ownerScoped,
 } from "@/src/server";
 
 export const dynamic = "force-dynamic";
+
+const RESPONSE_HEADERS = {
+	"Cache-Control": "private, no-store",
+	"X-Content-Type-Options": "nosniff",
+};
 
 /** One parser, result type erased to the common envelope. */
 type AnySectionParser = (body: unknown) => SettingsBodyResult<unknown>;
@@ -61,16 +64,16 @@ async function PUTHandler(request: Request, ctx: { params: Promise<{ section: st
 	if (!parser) {
 		return Response.json(
 			{ error: `unknown settings section "${section}"`, supported: Object.keys(SETTINGS_SECTIONS) },
-			{ status: 404 },
+			{ status: 404, headers: RESPONSE_HEADERS },
 		);
 	}
 	const body = await request.json().catch(() => null);
 	const parsed = parser(body);
 	if (!parsed.ok) {
-		return Response.json({ error: parsed.error }, { status: 400 });
+		return Response.json({ error: parsed.error }, { status: 400, headers: RESPONSE_HEADERS });
 	}
 	// Compare against the same record that this whole-section write replaces.
-	const record = readSettingsRecord() ?? { version: 1 };
+	const record = (await stores.settingsStore.readSettings()) ?? { version: 1 };
 	let agentHealed: AgentSettings | undefined;
 
 	// Section-specific cross-validation (against the catalog / the prompt
@@ -78,7 +81,7 @@ async function PUTHandler(request: Request, ctx: { params: Promise<{ section: st
 	if (section === "chat") {
 		const verdict = validateChatSettings(parsed.settings as ChatSettings);
 		if (!verdict.ok) {
-			return Response.json({ error: verdict.error, supported: verdict.supported }, { status: 400 });
+			return Response.json({ error: verdict.error, supported: verdict.supported }, { status: 400, headers: RESPONSE_HEADERS });
 		}
 	}
 	// New/replaced slot models pass the catalog gate. Unchanged saved model
@@ -87,7 +90,7 @@ async function PUTHandler(request: Request, ctx: { params: Promise<{ section: st
 	if (section === "models") {
 		const verdict = validateModelsSettings(parsed.settings as ModelsSettings, record.models);
 		if (!verdict.ok) {
-			return Response.json({ error: verdict.error, supported: verdict.supported }, { status: 400 });
+			return Response.json({ error: verdict.error, supported: verdict.supported }, { status: 400, headers: RESPONSE_HEADERS });
 		}
 	}
 	// A newly selected theme must exist. A saved theme whose file vanished
@@ -96,9 +99,9 @@ async function PUTHandler(request: Request, ctx: { params: Promise<{ section: st
 	if (section === "appearance") {
 		const appearance = parsed.settings as AppearanceSettings;
 		const theme = appearance.theme;
-		if (theme !== undefined && !isBuiltinThemeId(theme) && (await themeStore.readTheme(theme)) === null) {
+		if (theme !== undefined && !isBuiltinThemeId(theme) && (await stores.themeStore.readTheme(theme)) === null) {
 			if (theme !== record.appearance?.theme) {
-				return Response.json({ error: `unknown theme "${theme}"` }, { status: 400 });
+				return Response.json({ error: `unknown theme "${theme}"` }, { status: 400, headers: RESPONSE_HEADERS });
 			}
 			appearance.theme = "default";
 		}
@@ -114,7 +117,7 @@ async function PUTHandler(request: Request, ctx: { params: Promise<{ section: st
 		const segments = new Set(allSegmentPaths());
 		const orphans: string[] = [];
 		for (const [path, on] of Object.entries(agent.prompts ?? {})) {
-			if (on && (!segments.has(path) || promptOverrides.readOverride(path) === null)) orphans.push(path);
+			if (on && (!segments.has(path) || (await stores.promptOverrides.readOverride(path)) === null)) orphans.push(path);
 		}
 		if (orphans.length > 0) {
 			const prompts = { ...agent.prompts };
@@ -146,7 +149,7 @@ async function PUTHandler(request: Request, ctx: { params: Promise<{ section: st
 	// Read-modify-write ONE section of the record; everything else rides
 	// along untouched (other sections, unknown keys — sanitize preserves).
 	const next = { ...record, [section]: sectionOut };
-	const stored = writeSettingsRecord(next);
+	const stored = await writeStoredSettings(next);
 	// Drop the per-owner cache first, then re-read through effectiveSettings so
 	// every synchronous seam (cache retention, search, Claude Code, consent)
 	// sees the new record on its very next call.
@@ -157,7 +160,10 @@ async function PUTHandler(request: Request, ctx: { params: Promise<{ section: st
 	// decreasing never cancels active work.
 	refreshWorkerRequestAdmission();
 	const fileAccessError = fileAccessConfigurationError();
-	return Response.json({ settings: stored, ...(fileAccessError ? { fileAccessError } : {}) });
+	return Response.json(
+		{ settings: stored, ...(fileAccessError ? { fileAccessError } : {}) },
+		{ headers: RESPONSE_HEADERS },
+	);
 }
 
 // Tenancy: the body runs inside the caller's owner scope.

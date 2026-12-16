@@ -16,17 +16,29 @@
  * PUT/DELETE /api/settings/prompts/[...segment].
  */
 
-import { effectivePromptSegments, readSettingsRecord, ownerScoped } from "@/src/server";
+import { effectivePromptSegments, ownerScoped, readPromptOverridesMap, stores } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
-async function GETHandler() {
-	const switches = readSettingsRecord()?.agent?.prompts ?? {};
-	return Response.json({
-		prober: effectivePromptSegments("prober", switches),
-		teacher: effectivePromptSegments("teacher", switches),
-		practice: effectivePromptSegments("practice", switches),
-	});
+const RESPONSE_HEADERS = {
+	"Cache-Control": "private, no-store",
+	"X-Content-Type-Options": "nosniff",
+};
+
+async function GETHandler(_request?: Request) {
+	const [record, overrides] = await Promise.all([
+		stores.settingsStore.readSettings(),
+		readPromptOverridesMap(),
+	]);
+	const switches = record?.agent?.prompts ?? {};
+	return Response.json(
+		{
+			prober: effectivePromptSegments("prober", switches, overrides),
+			teacher: effectivePromptSegments("teacher", switches, overrides),
+			practice: effectivePromptSegments("practice", switches, overrides),
+		},
+		{ headers: RESPONSE_HEADERS },
+	);
 }
 
 // Tenancy: the body runs inside the caller's owner scope.

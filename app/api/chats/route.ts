@@ -1,6 +1,6 @@
 import { chainsForSelection, formatChainLine } from "@/src/core";
 import { newGraphContextMessage, type GraphContextPick } from "@/src/core";
-import { compactionInFlight, createChat, isTurnRunning, listChats, readSettingsRecord, stores, titleFromPrompt, ownerScoped } from "@/src/server";
+import { compactionInFlight, createChat, isTurnRunning, listChats, stores, titleFromPrompt, ownerScoped } from "@/src/server";
 import type { ChatListItem } from "@/src/core";
 
 export const dynamic = "force-dynamic";
@@ -88,7 +88,7 @@ async function POSTHandler(req: Request) {
 	// (PUT /api/chats/:id/settings). No strong slot configured (fresh BYOK
 	// boot) → no stamp; the turn gate's 503 models_not_configured envelope
 	// refuses honestly until the setup flow fills the slot.
-	const strong = readSettingsRecord()?.models?.strong;
+	const strong = (await stores.settingsStore.readSettings())?.models?.strong;
 	if (strong?.model) {
 		await stores.chatStore.saveSettings(chat.id, {
 			model: { provider: strong.model.provider, id: strong.model.id },
