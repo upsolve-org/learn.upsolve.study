@@ -54,6 +54,7 @@ import type { CoverageEntry,
 } from "./contracts/graph.ts";
 import type {
 	AuditVerdicts,
+	ChatSummary,
 	ExtractedChain,
 	GraphChain,
 	SessionFindings,
@@ -544,14 +545,33 @@ export async function graphSnapshot(deps: GraphDeps, sourceNames: Readonly<Recor
 	}
 	const sessions: Record<string, string> = {};
 	const fileSources: Record<string, string> = {};
-	// One read of the sources map per snapshot: readSources() re-reads and
-	// re-parses sources.json on every call.
-	const sourcePaths = new Map((await deps.graphStore.readSources()).map((s) => [s.id, s.filePath]));
+	// One read of the sources map and one listChats() call per snapshot:
+	// avoids N+1 getChat() queries (which load full records/blobs) and
+	// repeated sources.json parses.
+	const [sources, listedChats] =
+		sourceIds.size > 0
+			? await Promise.all([
+				Promise.resolve().then(() => deps.graphStore.readSources()),
+				typeof deps.chatStore.listChats === "function"
+					? Promise.resolve()
+						.then(() => deps.chatStore.listChats())
+						.then((chats) => new Map<string, ChatSummary>(chats.map((chat) => [chat.id, chat])))
+					: Promise.resolve(null),
+			])
+			: [[], null];
+	const sourcePaths = new Map(sources.map((s) => [s.id, s.filePath]));
 	for (const id of sourceIds) {
-		const chat = await deps.chatStore.getChat(id);
-		if (chat) {
-			sessions[id] = chat.title;
+		const listed = listedChats?.get(id);
+		if (listed && typeof listed.title === "string") {
+			sessions[id] = listed.title;
 			continue;
+		}
+		if (listedChats === null || listed !== undefined) {
+			const chat = await deps.chatStore.getChat(id);
+			if (chat) {
+				sessions[id] = chat.title;
+				continue;
+			}
 		}
 		const filePath = sourcePaths.get(id);
 		if (filePath !== undefined) fileSources[id] = filePath;
