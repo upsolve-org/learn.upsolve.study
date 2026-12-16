@@ -1,7 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Loader2Icon, MicIcon } from "lucide-react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { Loader2Icon, MicIcon, XIcon } from "lucide-react";
 import { useSettingsDialog } from "@/components/settings/settings-dialog";
 import { Hint } from "@/components/ui/hint";
 import { deepgramListenUrl, type DictationLanguage } from "@/src/core";
@@ -100,7 +100,11 @@ export const METER_TICK_MS = 60;
 /** Rolling history: 48 cells × 60ms ≈ 2.9s of recent loudness. */
 export const METER_CELLS = 48;
 /** 5 minutes of 16kHz 16-bit mono PCM — the local batch upload cap. */
-const MAX_LOCAL_PCM_BYTES = 9_600_000;
+export const MAX_LOCAL_PCM_BYTES = 9_600_000;
+/** Concise status notice while a 5-minute local recording auto-stops to transcribe. */
+export const DICTATION_LOCAL_LIMIT_TRANSCRIBING = "5-minute limit reached — transcribing recording…";
+/** Concise status notice once a 5-minute local recording has finished and transcribed. */
+export const DICTATION_LOCAL_LIMIT_NOTICE = "5-minute limit reached — recording finished and transcribed";
 
 /** The Deepgram key's id in the keys store (the env-var name — the Keys
  *  section's openRow state and the PUT /api/keys/:id seam). */
@@ -343,8 +347,10 @@ export type Dictation = {
 	blocked?: boolean;
 	toggleFor: (destination: DictationDestination) => void;
 	finishFor: (destinationId: string) => Promise<void>;
-	/** Terminal-state explanation, shown inside the wide button (cleared on the next start). */
+	/** Terminal-state explanation, surfaced in an accessible alert with dismiss (cleared on the next start). */
 	error: string | null;
+	/** Non-error informational notice (e.g. 5-minute local capture limit auto-stop). */
+	notice?: string | null;
 	/** Latest observed RMS, 0..1 — sampled by the meter's own tick, never reset. */
 	levelRef: { current: number };
 	/** Not idle — from the click until the stop completes (the optimistic window). */
@@ -372,6 +378,8 @@ export type Dictation = {
 	 * the keyless click leaves for Settings and the surface must come
 	 * back clean. */
 	clearError: () => void;
+	/** Clear the informational notice without starting a run. */
+	clearNotice?: () => void;
 };
 
 /**
@@ -400,6 +408,9 @@ export function useDictation({ append, destination = "primary", disabled = false
 	const disabledRef = useRef(disabled);
 	disabledRef.current = disabled;
 	const [error, setError] = useState<string | null>(null);
+	const [notice, setNotice] = useState<string | null>(null);
+	const clearError = useCallback(() => setError(null), []);
+	const clearNotice = useCallback(() => setNotice(null), []);
 	/** Latest RMS from the worklet — the meter samples this (dictate pattern). */
 	const levelRef = useRef(0);
 	/** Fresh fallback for the next start; a live run retains its own target. */
@@ -505,7 +516,10 @@ export function useDictation({ append, destination = "primary", disabled = false
 			if (endGen !== genRef.current) return;
 			appendPendingRef.current = false;
 			appendFailureRef.current = failed;
-			if (failed) setError(failed.error instanceof Error ? failed.error.message : "Dictation transcript could not be applied");
+			if (failed) {
+				setNotice(null);
+				setError(failed.error instanceof Error ? failed.error.message : "Dictation transcript could not be applied");
+			}
 			if (recordingOwner === owner) {
 				recordingOwner = null;
 				recordingTarget = null;
@@ -596,6 +610,7 @@ export function useDictation({ append, destination = "primary", disabled = false
 	const start = useCallback(async (destination?: DictationDestination) => {
 		if (disabledRef.current || phaseRef.current !== "idle") return;
 		if (recordingOwner !== null && recordingOwner !== owner) {
+			setNotice(null);
 			setError(DICTATION_ACTIVE_ELSEWHERE);
 			return;
 		}
@@ -606,6 +621,7 @@ export function useDictation({ append, destination = "primary", disabled = false
 		recordingTarget = target.append;
 		setDictationActive(true);
 		setError(null);
+		setNotice(null);
 		appendFailureRef.current = null;
 		setPhase("connecting");
 		reconnectsRef.current = 0;
@@ -680,6 +696,7 @@ export function useDictation({ append, destination = "primary", disabled = false
 						localPcmBytesRef.current + frame.byteLength > MAX_LOCAL_PCM_BYTES
 					) {
 						localCapHitRef.current = true;
+						setNotice(DICTATION_LOCAL_LIMIT_TRANSCRIBING);
 						stopRef.current();
 					}
 					if (localModeRef.current !== true) {
@@ -729,6 +746,11 @@ export function useDictation({ append, destination = "primary", disabled = false
 			localModeRef.current = true;
 			pendingRef.current = [];
 			setPhase("recording");
+			if (localPcmBytesRef.current >= MAX_LOCAL_PCM_BYTES && !localCapHitRef.current) {
+				localCapHitRef.current = true;
+				setNotice(DICTATION_LOCAL_LIMIT_TRANSCRIBING);
+				stopRef.current();
+			}
 			return;
 		}
 		localModeRef.current = false;
@@ -756,6 +778,7 @@ export function useDictation({ append, destination = "primary", disabled = false
 		if (localModeRef.current === true) {
 			// Local batch: one WAV upload, then the single deferred append via
 			// cleanup() (same buffer/flush/finish semantics as Deepgram).
+			const reachedCap = localCapHitRef.current;
 			const wav = encodePcm16Wav(localPcmRef.current, sharedCtx?.sampleRate ?? 16000);
 			localPcmRef.current = [];
 			localPcmBytesRef.current = 0;
@@ -773,8 +796,10 @@ export function useDictation({ append, destination = "primary", disabled = false
 					const text = (data.text ?? "").trim();
 					if (gen !== genRef.current) return;
 					if (text) bufferRef.current.push(text);
+					if (reachedCap) setNotice(DICTATION_LOCAL_LIMIT_NOTICE);
 				} catch (e) {
 					if (gen !== genRef.current) return;
+					setNotice(null);
 					setError(e instanceof Error ? e.message : "Transcription failed");
 				} finally {
 					if (localAbortRef.current === controller) localAbortRef.current = null;
@@ -810,6 +835,7 @@ export function useDictation({ append, destination = "primary", disabled = false
 		// buffer makes that flush a no-op. Also kills a "stopping" run: the
 		// flush already underway is abandoned (its timer is cleared inside).
 		bufferRef.current = [];
+		setNotice(null);
 		cleanup();
 	}, [cleanup]);
 
@@ -867,13 +893,15 @@ export function useDictation({ append, destination = "primary", disabled = false
 		toggleFor,
 		finishFor,
 		error,
+		notice,
 		levelRef,
 		active: phase !== "idle",
 		toggle,
 		stop,
 		finish,
 		cancel,
-		clearError: () => setError(null),
+		clearError,
+		clearNotice,
 	};
 }
 
@@ -890,13 +918,16 @@ export function useDictation({ append, destination = "primary", disabled = false
  *             (full text in the tooltip), cleared on the next click.
  */
 export function DictationBar({ dictation, disabled = false }: { dictation: Dictation; disabled?: boolean }) {
-	const { phase, error, levelRef, toggle, active, clearError, blocked } = dictation;
+	const { phase, error, levelRef, toggle, active, clearError, clearNotice, blocked } = dictation;
 	const { open: openSettings } = useSettingsDialog();
+	const feedbackId = useId();
 	/** The keyless click (zero-keys wave, owner dictation trio): the errored
 	 *  idle button deep-links Settings → Keys → the Deepgram row and clears
 	 *  the error — the surface is clean when the user returns. Any other
 	 *  error keeps the old behavior (click = retry, which clears). */
 	const keyless = error === DICTATION_KEYLESS;
+	const visibleNotice = blocked ? null : (dictation.notice ?? null);
+	const showMeter = !(phase === "stopping" && visibleNotice);
 	const [levels, setLevels] = useState<number[]>(() => Array.from({ length: METER_CELLS }, () => 0));
 	/** Adaptive cell count (owner round 2): derived from the meter's
 	 *  measured width — narrow rows show fewer bars instead of
@@ -907,7 +938,7 @@ export function DictationBar({ dictation, disabled = false }: { dictation: Dicta
 	// The meter's own heartbeat — 60ms samples of the level ref into a
 	// rolling ring. Only THIS strip re-renders; the page never does.
 	useEffect(() => {
-		if (!active) return;
+		if (!active || !showMeter) return;
 		setLevels(Array.from({ length: METER_CELLS }, () => 0));
 		const id = setInterval(() => {
 			setLevels((ring) => {
@@ -917,7 +948,7 @@ export function DictationBar({ dictation, disabled = false }: { dictation: Dicta
 			});
 		}, METER_TICK_MS);
 		return () => clearInterval(id);
-	}, [active, levelRef]);
+	}, [active, levelRef, showMeter]);
 
 	// Fit the cell count to the available width (4px pitch per cell:
 	// 2px bar + 2px gap, clamped 8..48). The meter div's width is set by
@@ -925,7 +956,7 @@ export function DictationBar({ dictation, disabled = false }: { dictation: Dicta
 	// it once per activation + on resize keeps the strip honest in the
 	// draft/home rows where the slider leaves little middle.
 	useEffect(() => {
-		if (!active) return;
+		if (!active || !showMeter) return;
 		const el = meterRef.current;
 		if (!el) return;
 		const fit = () => {
@@ -936,33 +967,107 @@ export function DictationBar({ dictation, disabled = false }: { dictation: Dicta
 		const ro = new ResizeObserver(fit);
 		ro.observe(el);
 		return () => ro.disconnect();
-	}, [active]);
+	}, [active, showMeter]);
 
 	if (!active) {
+		if (error) {
+			return (
+				<div className="flex w-full min-w-0 items-center gap-1.5" data-testid="dictation-error-row">
+					<Hint label={keyless ? "Open Deepgram key settings" : "Retry dictation"} side="top">
+						<button
+							type="button"
+							onClick={() => {
+								if (keyless) {
+									clearError();
+									openSettings("keys", DEEPGRAM_KEY_ID);
+								} else {
+									toggle();
+								}
+							}}
+							disabled={disabled || blocked}
+							aria-label={keyless ? "Open Deepgram key settings" : "Retry dictation"}
+							aria-describedby={feedbackId}
+							data-testid="dictation-toggle"
+							className="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-md border border-border/50 bg-card/50 px-2 text-xs text-muted-foreground shadow-lg backdrop-blur transition-colors hover:border-border hover:text-foreground disabled:opacity-40"
+						>
+							<MicIcon className="size-3.5 shrink-0" aria-hidden />
+							<span>{keyless ? "Set key" : "Dictate"}</span>
+						</button>
+					</Hint>
+					<div
+						id={feedbackId}
+						role="alert"
+						data-testid="dictation-feedback"
+						className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md border border-destructive/40 bg-destructive/10 px-2 text-xs text-destructive shadow-lg backdrop-blur"
+					>
+						<span title={error} className="min-w-0 flex-1 truncate">{error}</span>
+						<button
+							type="button"
+							onClick={clearError}
+							aria-label="Dismiss dictation error"
+							data-testid="dictation-dismiss"
+							className="flex size-5 shrink-0 items-center justify-center rounded-sm text-destructive/80 transition-colors hover:bg-destructive/20 hover:text-destructive"
+						>
+							<XIcon className="size-3" aria-hidden />
+						</button>
+					</div>
+				</div>
+			);
+		}
+		if (visibleNotice) {
+			return (
+				<div className="flex w-full min-w-0 items-center gap-1.5" data-testid="dictation-notice-row">
+					<Hint label="Dictate" action="toggle-dictation" side="top">
+						<button
+							type="button"
+							onClick={toggle}
+							disabled={disabled || blocked}
+							aria-label="Start dictation"
+							aria-describedby={feedbackId}
+							data-testid="dictation-toggle"
+							className="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-md border border-border/50 bg-card/50 px-2 text-xs text-muted-foreground/70 shadow-lg backdrop-blur transition-colors hover:border-border hover:text-muted-foreground disabled:opacity-40"
+						>
+							<MicIcon className="size-3.5 shrink-0" aria-hidden />
+							<span>Dictate</span>
+						</button>
+					</Hint>
+					<div
+						id={feedbackId}
+						role="status"
+						aria-live="polite"
+						data-testid="dictation-notice"
+						className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md border border-border/60 bg-card/80 px-2 text-xs text-muted-foreground shadow-lg backdrop-blur"
+					>
+						<span title={visibleNotice} className="min-w-0 flex-1 truncate">{visibleNotice}</span>
+						<button
+							type="button"
+							onClick={() => clearNotice?.()}
+							aria-label="Dismiss dictation notice"
+							data-testid="dictation-dismiss-notice"
+							className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground/80 transition-colors hover:bg-accent hover:text-foreground"
+						>
+							<XIcon className="size-3" aria-hidden />
+						</button>
+					</div>
+				</div>
+			);
+		}
 		return (
 			<Hint
-				// The error line truncates in the button; its tooltip reveals it.
-				label={error ?? "Dictate"}
-				action={error ? undefined : "toggle-dictation"}
+				label="Dictate"
+				action="toggle-dictation"
 				side="top"
 			>
 				<button
 					type="button"
-					onClick={() => {
-						if (keyless) {
-							clearError();
-							openSettings("keys", DEEPGRAM_KEY_ID);
-						} else {
-							toggle();
-						}
-					}}
+					onClick={toggle}
 					disabled={disabled || blocked}
-					aria-label={error ? `Dictation failed: ${error}` : "Start dictation"}
+					aria-label="Start dictation"
 					data-testid="dictation-toggle"
 					className="flex h-7 w-full items-center justify-center gap-1.5 rounded-md border border-border/50 bg-card/50 text-xs text-muted-foreground/70 shadow-lg backdrop-blur transition-colors hover:border-border hover:text-muted-foreground"
 				>
-					<MicIcon className="size-3.5" />
-					<span className="max-w-full truncate">{error ?? "Dictate"}</span>
+					<MicIcon className="size-3.5" aria-hidden />
+					<span className="max-w-full truncate">Dictate</span>
 				</button>
 			</Hint>
 		);
@@ -984,15 +1089,27 @@ export function DictationBar({ dictation, disabled = false }: { dictation: Dicta
 				</button>
 			</Hint>
 			<span className="size-1.5 shrink-0 animate-pulse rounded-full bg-destructive" aria-hidden />
-			<div ref={meterRef} className="flex h-4 min-w-0 flex-1 items-center gap-[2px]" data-testid="dictation-meter">
-				{levels.slice(-cellCount).map((v, i) => (
-					<span
-						key={i}
-						className="min-w-0 flex-1 rounded-full bg-foreground/40"
-						style={{ height: `${2 + Math.round(v * 14)}px` }}
-					/>
-				))}
-			</div>
+			{showMeter ? (
+				<div ref={meterRef} className="flex h-4 min-w-0 flex-1 items-center gap-[2px]" data-testid="dictation-meter">
+					{levels.slice(-cellCount).map((v, i) => (
+						<span
+							key={i}
+							className="min-w-0 flex-1 rounded-full bg-foreground/40"
+							style={{ height: `${2 + Math.round(v * 14)}px` }}
+						/>
+					))}
+				</div>
+			) : (
+				<span
+					role="status"
+					aria-live="polite"
+					data-testid="dictation-notice"
+					title={visibleNotice ?? undefined}
+					className="min-w-0 flex-1 truncate text-xs text-muted-foreground"
+				>
+					{visibleNotice}
+				</span>
+			)}
 		</div>
 	);
 }

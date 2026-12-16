@@ -2,15 +2,36 @@
 
 import { cloneElement, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactElement, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { Loader2Icon, PaperclipIcon } from "lucide-react";
-import { directoryReferencePath, quoteFilePath } from "@/src/core";
+import { Loader2Icon, PaperclipIcon, XIcon } from "lucide-react";
+import { directoryReferencePath, parseComposerTokens, quoteFilePath } from "@/src/core";
 import { Hint } from "@/components/ui/hint";
 import { INSERT_FILE_PATHS_EVENT, INSERT_TEXT_EVENT } from "@/components/path-input";
+import { readPathInput } from "@/components/path-input-dom";
 import { BROWSER_NOTICE } from "@/components/file-path-drop-zone";
+import { InteractionLayerOwner, useInteractionLayer, useInteractionLayers, useOptionalInteractionLayers } from "./interaction-layers";
+import { INTERACTION_LAYER_Z_BASE } from "./host-dialog";
+import { isInteractionScopeEligible } from "./plugin-input-focus";
 
-const MAX_WEB_ATTACHMENT_BYTES = 15 * 1024 * 1024;
-const MAX_WEB_REQUEST_BYTES = 25 * 1024 * 1024;
+export const MAX_WEB_ATTACHMENT_BYTES = 15 * 1024 * 1024;
+export const MAX_WEB_REQUEST_BYTES = 25 * 1024 * 1024;
 const WEB_ACCEPT = ".pdf,.md,.markdown,.txt,.csv,.tsv,.json,.tex,.rst,.org,.html,.xml,.yaml,.yml,.js,.ts,.tsx,.jsx,.py,.rs,.go,.java,.c,.cpp,.h,.hpp,.sh,.sql";
+
+/** Client-side pre-flight check matching POST /api/attachments limits so empty
+ *  or oversized selections fail immediately without a wasted multipart upload. */
+export function validateWebAttachments(files: readonly File[]): string | null {
+	const empty = files.find((file) => file.size === 0);
+	if (empty) {
+		return empty.name ? `"${empty.name}" is empty and cannot be attached.` : "Cannot attach an empty file.";
+	}
+	const oversized = files.find((file) => file.size > MAX_WEB_ATTACHMENT_BYTES);
+	if (oversized) {
+		return `"${oversized.name}" exceeds the 15 MB per-file limit.`;
+	}
+	if (files.reduce((sum, file) => sum + file.size, 0) > MAX_WEB_REQUEST_BYTES) {
+		return "Selected files exceed the 25 MB total upload limit.";
+	}
+	return null;
+}
 
 interface UploadedAttachmentResponse {
 	attachments?: Array<{
@@ -23,9 +44,6 @@ interface UploadedAttachmentResponse {
 	}>;
 	error?: string;
 }
-import { InteractionLayerOwner, useInteractionLayer, useInteractionLayers, useOptionalInteractionLayers } from "./interaction-layers";
-import { INTERACTION_LAYER_Z_BASE } from "./host-dialog";
-import { isInteractionScopeEligible } from "./plugin-input-focus";
 
 /** Picked files → the rooted paths an editor chips (issue #285), via the
  *  desktop bridge. Same validity rule as drops: a file without a usable
@@ -159,13 +177,9 @@ export function AttachFilesButton({ editorRef }: { editorRef: React.RefObject<HT
 	};
 	const uploadWebFiles = async (files: File[]) => {
 		if (files.length === 0 || uploading) return;
-		const oversized = files.find((file) => file.size > MAX_WEB_ATTACHMENT_BYTES);
-		if (oversized) {
-			setNotice(`"${oversized.name}" exceeds the 15 MB per-file limit.`);
-			return;
-		}
-		if (files.reduce((sum, file) => sum + file.size, 0) > MAX_WEB_REQUEST_BYTES) {
-			setNotice("Selected files exceed the 25 MB upload limit.");
+		const validationError = validateWebAttachments(files);
+		if (validationError) {
+			setNotice(validationError);
 			return;
 		}
 		setUploading(true);
@@ -179,16 +193,25 @@ export function AttachFilesButton({ editorRef }: { editorRef: React.RefObject<HT
 				setNotice(payload.error || "Could not upload file. Try again.");
 				return;
 			}
+			const editor = editorRef.current;
+			const existingPaths = new Set<string>();
+			if (editor?.isConnected) {
+				for (const token of parseComposerTokens(readPathInput(editor))) {
+					if (token.kind === "path" && token.path.startsWith("/uploads/")) {
+						existingPaths.add(token.path);
+					}
+				}
+			}
 			const chipPaths: string[] = [];
 			const inlineBlocks: string[] = [];
 			for (const item of payload.attachments) {
 				if (item.inlineText !== undefined) {
 					inlineBlocks.push(`\n[${item.filename}]\n${item.inlineText}\n`);
-				} else {
+				} else if (item.virtualPath && !existingPaths.has(item.virtualPath)) {
+					existingPaths.add(item.virtualPath);
 					chipPaths.push(item.virtualPath);
 				}
 			}
-			const editor = editorRef.current;
 			if (editor?.isConnected) {
 				if (chipPaths.length > 0) {
 					editor.dispatchEvent(new CustomEvent(INSERT_FILE_PATHS_EVENT, { detail: chipPaths }));
@@ -218,6 +241,7 @@ export function AttachFilesButton({ editorRef }: { editorRef: React.RefObject<HT
 					e.currentTarget.value = ""; // allow re-picking the same file
 					if (picked.length === 0) return;
 					if (desktop) {
+						setNotice("");
 						const resolve = window.lh?.getPathForFile;
 						const { paths } = resolve ? pathsForFiles(picked, resolve) : { paths: [] };
 						if (paths.length > 0) editorRef.current?.dispatchEvent(new CustomEvent(INSERT_FILE_PATHS_EVENT, { detail: paths }));
@@ -247,11 +271,20 @@ export function AttachFilesButton({ editorRef }: { editorRef: React.RefObject<HT
 				</button>
 			</Hint>
 			{(open || notice) && <AttachmentPopup anchorRef={buttonRef} rootRef={popupRef} open={open} close={() => setOpen(false)}><div ref={popupRef} role={open ? "menu" : "status"}
+				aria-live={open ? undefined : "polite"}
 				aria-label={open ? "Attach files or a folder" : undefined}
 				data-testid="attachment-popup"
 				style={{ position: "fixed", zIndex: 60, ...(placement ?? { left: 0, top: 0, visibility: "hidden" }), overflowY: "auto" }}
 				className={open ? "w-max rounded-lg border bg-card p-1 shadow-lg" : "w-64 rounded-lg border bg-card p-2 text-xs text-muted-foreground shadow-lg"}
 				onKeyDown={(event) => {
+					if (!open) {
+						if (event.key === "Escape") {
+							event.preventDefault();
+							setNotice("");
+							buttonRef.current?.focus();
+						}
+						return;
+					}
 					const buttons = Array.from(popupRef.current?.querySelectorAll<HTMLButtonElement>("button") ?? []);
 					const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
 					const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : event.key === "ArrowDown" ? (index + 1) % buttons.length : event.key === "ArrowUp" ? (index - 1 + buttons.length) % buttons.length : -1;
@@ -262,7 +295,20 @@ export function AttachFilesButton({ editorRef }: { editorRef: React.RefObject<HT
 						onClick={() => { setOpen(false); pickerRef.current?.click(); }}>Files</button>
 					<button type="button" role="menuitem" className="block w-full rounded px-2 py-1 text-left text-xs hover:bg-accent"
 						onClick={() => { void chooseFolder(); }}>Folder</button>
-				</> : notice}
+				</> : (
+					<div className="flex items-start gap-2">
+						<span className="min-w-0 flex-1 break-words">{notice}</span>
+						<button
+							type="button"
+							aria-label="Dismiss attachment notice"
+							data-testid="attachment-notice-dismiss"
+							onClick={() => setNotice("")}
+							className="-mr-0.5 -mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+						>
+							<XIcon className="size-3" aria-hidden />
+						</button>
+					</div>
+				)}
 			</div></AttachmentPopup>}
 		</div>
 	);
