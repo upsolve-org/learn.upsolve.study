@@ -1,23 +1,42 @@
 import { compactionInFlight, deleteChatSession, getChat, isTurnRunning, sessionCoverage, sessionCost, stores, turnFailure, type ChatDeleteMode, pluginQuestionAvailabilityOf, reconcilePluginQuestionCompatibility, type QuestionTypeResolver, getPluginQuestionTypeResolver, getPluginHost, pluginProblemAvailabilityOf, type ProblemTypeResolver, ownerScoped } from "@/src/server";
 import { pendingPluginQuestionOf, activeProblemOf } from "@/src/core";
 
+export const dynamic = "force-dynamic";
+
+const CHAT_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const MAX_RENAME_TITLE_LENGTH = 500;
+const NO_STORE_HEADERS = { "Cache-Control": "private, no-store" };
+
+function isValidChatId(id: string): boolean {
+	return CHAT_ID.test(id);
+}
+
+function invalidChatIdResponse(): Response {
+	return Response.json({ error: "Invalid chat id" }, { status: 400, headers: NO_STORE_HEADERS });
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 async function GETHandler(_req: Request, { params }: { params: Promise<{ id: string }> }) {
 	const { id } = await params;
+	if (!isValidChatId(id)) return invalidChatIdResponse();
 	await reconcilePluginQuestionCompatibility(stores.chatStore, id);
 	let chat = await getChat(id);
-	if (!chat) return Response.json({ error: "Not found" }, { status: 404 });
+	if (!chat) return Response.json({ error: "Not found" }, { status: 404, headers: NO_STORE_HEADERS });
 	let questionResolver: QuestionTypeResolver | undefined;
 	if (pendingPluginQuestionOf(chat.messages)) {
 		try { questionResolver = await getPluginQuestionTypeResolver(); } catch { /* unavailable fallback */ }
 		// No awaited plugin startup may separate this read from the response projection.
 		chat = await getChat(id);
-		if (!chat) return Response.json({ error: "Not found" }, { status: 404 });
+		if (!chat) return Response.json({ error: "Not found" }, { status: 404, headers: NO_STORE_HEADERS });
 	}
 	let problemResolver: ProblemTypeResolver | undefined;
 	if (activeProblemOf(chat.messages)?.pluginProblem) {
 		try { problemResolver = (await getPluginHost()).resolveProblemType; } catch { /* unavailable fallback */ }
 		chat = await getChat(id);
-		if (!chat) return Response.json({ error: "Not found" }, { status: 404 });
+		if (!chat) return Response.json({ error: "Not found" }, { status: 404, headers: NO_STORE_HEADERS });
 	}
 	// turnInFlight lets a returning client re-attach to a running turn
 	// (chat-handler write-ahead + registry — see src/server/turn-liveness.ts).
@@ -31,18 +50,21 @@ async function GETHandler(_req: Request, { params }: { params: Promise<{ id: str
 	// re-attach to a running turn; coverage is the chat view's ring meter.
 	// Snapshot bytes have a session-scoped endpoint; do not resend the whole image pool on every poll.
 	const { imageSnapshots: _imageSnapshots, ...record } = chat;
-	return Response.json({
-		...record,
-		messages: chat.messages,
-		pluginQuestionAvailability: pluginQuestionAvailabilityOf(chat, questionResolver),
-		pluginProblemAvailability: pluginProblemAvailabilityOf(chat, problemResolver),
-		pricing: sessionCost(chat),
-		turnInFlight: isTurnRunning(id),
-		// Also reaches idle views that missed the failing turn's stream.
-		turnError: turnFailure(id),
-		compacting: compactionInFlight(id),
-		coverage: await sessionCoverage(id),
-	});
+	return Response.json(
+		{
+			...record,
+			messages: chat.messages,
+			pluginQuestionAvailability: pluginQuestionAvailabilityOf(chat, questionResolver),
+			pluginProblemAvailability: pluginProblemAvailabilityOf(chat, problemResolver),
+			pricing: sessionCost(chat),
+			turnInFlight: isTurnRunning(id),
+			// Also reaches idle views that missed the failing turn's stream.
+			turnError: turnFailure(id),
+			compacting: compactionInFlight(id),
+			coverage: await sessionCoverage(id),
+		},
+		{ headers: NO_STORE_HEADERS },
+	);
 }
 
 /**
@@ -54,14 +76,39 @@ async function GETHandler(_req: Request, { params }: { params: Promise<{ id: str
  */
 async function PUTHandler(req: Request, { params }: { params: Promise<{ id: string }> }) {
 	const { id } = await params;
-	if (!(await getChat(id))) return Response.json({ error: "Not found" }, { status: 404 });
-	const body = (await req.json().catch(() => null)) as { title?: unknown } | null;
-	if (typeof body?.title !== "string" || body.title.trim() === "") {
-		return Response.json({ error: "title must be a non-empty string" }, { status: 400 });
+	if (!isValidChatId(id)) return invalidChatIdResponse();
+	let rawBody: unknown;
+	try {
+		rawBody = await req.json();
+	} catch {
+		return Response.json({ error: "Invalid JSON body" }, { status: 400, headers: NO_STORE_HEADERS });
 	}
-	const title = body.title.trim();
-	const record = await stores.chatStore.renameChat(id, title);
-	return Response.json({ title: record.title });
+	if (!isPlainObject(rawBody)) {
+		return Response.json({ error: "Request body must be a JSON object" }, { status: 400, headers: NO_STORE_HEADERS });
+	}
+	if (typeof rawBody.title !== "string" || rawBody.title.trim() === "") {
+		return Response.json({ error: "title must be a non-empty string" }, { status: 400, headers: NO_STORE_HEADERS });
+	}
+	if (rawBody.title.includes("\0")) {
+		return Response.json({ error: "title must not contain null bytes" }, { status: 400, headers: NO_STORE_HEADERS });
+	}
+	const title = rawBody.title.trim();
+	if (title.length > MAX_RENAME_TITLE_LENGTH) {
+		return Response.json(
+			{ error: `title must be at most ${MAX_RENAME_TITLE_LENGTH} characters` },
+			{ status: 400, headers: NO_STORE_HEADERS },
+		);
+	}
+	if (!(await getChat(id))) return Response.json({ error: "Not found" }, { status: 404, headers: NO_STORE_HEADERS });
+	try {
+		const record = await stores.chatStore.renameChat(id, title);
+		return Response.json({ title: record.title }, { headers: NO_STORE_HEADERS });
+	} catch (err) {
+		if (err instanceof Error && err.message.startsWith("Chat not found:")) {
+			return Response.json({ error: "Not found" }, { status: 404, headers: NO_STORE_HEADERS });
+		}
+		throw err;
+	}
 }
 
 /**
@@ -86,6 +133,7 @@ async function PUTHandler(req: Request, { params }: { params: Promise<{ id: stri
  */
 async function DELETEHandler(req: Request, { params }: { params: Promise<{ id: string }> }) {
 	const { id } = await params;
+	if (!isValidChatId(id)) return invalidChatIdResponse();
 	const mode = new URL(req.url).searchParams.get("mode");
 	if (mode !== "preserve-graph" && mode !== "delete-nodes") {
 		return Response.json(
@@ -93,7 +141,7 @@ async function DELETEHandler(req: Request, { params }: { params: Promise<{ id: s
 				error: 'mode is required and must be "preserve-graph" or "delete-nodes"',
 				code: "bad_mode",
 			},
-			{ status: 400 },
+			{ status: 400, headers: NO_STORE_HEADERS },
 		);
 	}
 	const outcome = await deleteChatSession(id, mode as ChatDeleteMode);
@@ -103,17 +151,20 @@ async function DELETEHandler(req: Request, { params }: { params: Promise<{ id: s
 				error: outcome.error,
 				code: outcome.code,
 				...("jobIds" in outcome ? { jobIds: outcome.jobIds } : {}),
-		},
-			{ status: outcome.status },
+			},
+			{ status: outcome.status, headers: NO_STORE_HEADERS },
 		);
 	}
-	return Response.json({
-		ok: true,
-		mode: outcome.mode,
-		stats: outcome.stats,
-		jobsRemoved: outcome.jobsRemoved,
-		graphRevision: outcome.graphRevision,
-	});
+	return Response.json(
+		{
+			ok: true,
+			mode: outcome.mode,
+			stats: outcome.stats,
+			jobsRemoved: outcome.jobsRemoved,
+			graphRevision: outcome.graphRevision,
+		},
+		{ headers: NO_STORE_HEADERS },
+	);
 }
 
 // Tenancy: the body runs inside the caller's owner scope.

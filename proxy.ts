@@ -1,7 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { apiRequestRefusal } from "./src/server/desktop-access.ts";
 import { hostedConfig } from "./src/core/hosted.ts";
-import { authApiPath, deniedPath, documentEndpointExempt, loginPath, safeReturnPath, signInCallbackPath, signupPath } from "./src/core/auth-routes.ts";
+import { authApiPath, DENIED_PATH, deniedPath, documentEndpointExempt, LOGIN_PATH, loginPath, safeReturnPath, signInCallbackPath, signupPath } from "./src/core/auth-routes.ts";
 import { admittedUser, isOperator } from "./src/core/hosted-admission.ts";
 import { getSessionUser, hostedIdentityFromHeaders } from "./src/server/auth.ts";
 
@@ -54,6 +54,28 @@ function ownerHeaders(request: NextRequest, owner: string | undefined, operator 
 }
 
 /**
+ * Base URL for proxy redirects. Behind a reverse proxy `request.url` can be
+ * the internal listener (e.g. `http://localhost:8300/...`); when `APP_ORIGIN`
+ * is explicitly set to a valid http(s) origin, resolve redirects against it so
+ * `Location` never leaks the internal address. When unset (local/dev/tests),
+ * keep `request.url`.
+ */
+function redirectBase(request: NextRequest): string {
+	const raw = process.env.APP_ORIGIN?.trim();
+	if (raw) {
+		try {
+			const parsed = new URL(raw);
+			if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+				return parsed.origin;
+			}
+		} catch {
+			// Ignore malformed APP_ORIGIN and fall back to request.url.
+		}
+	}
+	return request.url;
+}
+
+/**
  * Hosted mode: keep signed-out traffic out of private pages. Session cookies
  * are Better Auth's; getSessionUser resolves them through the same server
  * seam the route handlers use. The verified id is forwarded as `x-lh-owner`
@@ -70,11 +92,18 @@ async function sessionGate(request: NextRequest) {
 	const upstream = NextResponse.next({ request: { headers: ownerHeaders(request, admitted ? user!.id : undefined, admitted && isOperator(user?.email)) } });
 	if (admitted || publicPage) return upstream;
 	// Signed in but not admitted: explain rather than loop back to sign-in.
-	if (user) return NextResponse.redirect(new URL("/auth/denied", request.url));
-	const target = new URL("/auth/login", request.url);
+	const base = redirectBase(request);
+	if (user) {
+		return NextResponse.redirect(new URL(DENIED_PATH, base), {
+			headers: { "Cache-Control": "no-store" },
+		});
+	}
+	const target = new URL(LOGIN_PATH, base);
 	const back = safeReturnPath(`${pathname}${search}`);
 	if (back !== "/") target.searchParams.set("next", back);
-	return NextResponse.redirect(target);
+	return NextResponse.redirect(target, {
+		headers: { "Cache-Control": "no-store" },
+	});
 }
 
 /** Files under /public and the manifest family: no session needed. */
@@ -102,8 +131,6 @@ export async function proxy(request: NextRequest) {
 	}
 
 	if (hosted && (pathname === "/api" || pathname.startsWith("/api/"))) {
-		// The page callback only redirects; unchanged from the previous gate.
-		if (signInCallbackPath(pathname)) return NextResponse.next();
 		return apiGate(request);
 	}
 	if (hosted) return sessionGate(request);
