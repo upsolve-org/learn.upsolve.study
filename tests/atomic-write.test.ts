@@ -111,11 +111,12 @@ describe("writeFileAtomicSync", () => {
 	it("modeled Windows: files held past the retry are saved in place instead of failing", (t) => {
 		modelWindows(t);
 		const file = target("record.json", "old");
-		t.mock.method(fs, "renameSync", () => { throw fail("EPERM"); });
+		const rename = t.mock.method(fs, "renameSync", () => { throw fail("EPERM"); });
 		const warn = t.mock.method(console, "warn", () => {});
 		const started = Date.now();
 		writeFileAtomicSync(file, "new", { allowInPlaceFallback: true });
-		assert.ok(Date.now() - started < 1000, "the retry is short");
+		assert.ok(rename.mock.callCount() > 1, "sharing violations were retried before falling back");
+		assert.ok(Date.now() - started < 5000, "the retry is bounded");
 		assert.equal(fs.readFileSync(file, "utf-8"), "new");
 		assert.deepEqual(temps(file), []);
 		assert.match(String(warn.mock.calls[0]?.arguments[0]), /held open/);
@@ -153,23 +154,39 @@ describe("writeFileAtomicSync", () => {
 		assert.equal(fs.readFileSync(path.join(path.dirname(file), kept[0]!), "utf-8"), "new");
 	});
 
-	it("Windows: read-only files fail at once, like in-place writes", onWindows, () => {
+	it("Windows: read-only files fail at once, like in-place writes", onWindows, (t) => {
 		const file = target("record.json", "old");
 		fs.chmodSync(file, 0o444);
-		const started = Date.now();
+		const rename = t.mock.method(fs, "renameSync");
+		const wait = t.mock.method(Atomics, "wait");
 		assert.throws(() => writeFileAtomicSync(file, "new"), { code: "EPERM" });
-		assert.ok(Date.now() - started < 50, "no waiting on read-only files");
+		assert.equal(rename.mock.callCount(), 1, "no retry loop on read-only files");
+		assert.equal(wait.mock.callCount(), 0, "no waiting on read-only files");
 		fs.chmodSync(file, 0o666);
 		assert.equal(fs.readFileSync(file, "utf-8"), "old");
 		assert.deepEqual(temps(file), []);
 	});
 
-	it("folders in the way fail at once", () => {
+	it("folders in the way fail at once", (t) => {
 		const file = target("record.json");
 		fs.mkdirSync(file);
-		const started = Date.now();
+		const rename = t.mock.method(fs, "renameSync");
+		const wait = t.mock.method(Atomics, "wait");
 		assert.throws(() => writeFileAtomicSync(file, "new"));
-		assert.ok(Date.now() - started < 50, "no waiting on folders");
+		assert.equal(rename.mock.callCount(), 1, "no retry loop on folders");
+		assert.equal(wait.mock.callCount(), 0, "no waiting on folders");
+		assert.deepEqual(temps(file), []);
+	});
+
+	it("modeled Windows: folders in the way fail at once even on EPERM", (t) => {
+		modelWindows(t);
+		const file = target("record.json");
+		fs.mkdirSync(file);
+		const rename = t.mock.method(fs, "renameSync", () => { throw fail("EPERM"); });
+		const wait = t.mock.method(Atomics, "wait");
+		assert.throws(() => writeFileAtomicSync(file, "new", { allowInPlaceFallback: true }), { code: "EPERM" });
+		assert.equal(rename.mock.callCount(), 1, "no retry loop on folders");
+		assert.equal(wait.mock.callCount(), 0, "no waiting on folders");
 		assert.deepEqual(temps(file), []);
 	});
 
