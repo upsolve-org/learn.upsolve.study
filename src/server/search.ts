@@ -24,6 +24,74 @@ import { resolveSettings } from "../core/settings-resolution.ts";
 import { keyValue } from "./keys.ts";
 import { cachedSettings } from "./stores.ts";
 
+/** Maximum accepted search query length (matches Brave & Tavily's 400-char wire ceiling). */
+export const MAX_SEARCH_QUERY_LENGTH = 400;
+
+function isWhitespaceCode(code: number): boolean {
+	return (
+		code === 0x20 ||
+		(code >= 0x09 && code <= 0x0d) ||
+		code === 0xa0 ||
+		code === 0x1680 ||
+		(code >= 0x2000 && code <= 0x200a) ||
+		code === 0x2028 ||
+		code === 0x2029 ||
+		code === 0x202f ||
+		code === 0x205f ||
+		code === 0x3000 ||
+		code === 0xfeff
+	);
+}
+
+/**
+ * Normalize a search query in single-pass linear time (no regex backtracking):
+ * drops NUL/C0/DEL control characters, collapses whitespace runs to a single
+ * space, trims outer whitespace, and caps at MAX_SEARCH_QUERY_LENGTH without
+ * splitting a trailing UTF-16 surrogate pair. Returns "" for empty/blank input.
+ */
+export function normalizeSearchQuery(raw: string): string {
+	if (typeof raw !== "string") return "";
+	let out = "";
+	let pendingSpace = false;
+	for (let i = 0; i < raw.length; i++) {
+		const code = raw.charCodeAt(i);
+		if (isWhitespaceCode(code)) {
+			if (out.length > 0) pendingSpace = true;
+			continue;
+		}
+		if (code < 0x20 || code === 0x7f) continue;
+		if (pendingSpace) {
+			if (out.length + 1 >= MAX_SEARCH_QUERY_LENGTH) break;
+			out += " ";
+			pendingSpace = false;
+		}
+		if (code >= 0xd800 && code <= 0xdbff) {
+			const next = i + 1 < raw.length ? raw.charCodeAt(i + 1) : 0;
+			if (next >= 0xdc00 && next <= 0xdfff) {
+				if (out.length + 2 > MAX_SEARCH_QUERY_LENGTH) break;
+				out += raw[i]! + raw[i + 1]!;
+				i++;
+			}
+			continue;
+		}
+		if (code >= 0xdc00 && code <= 0xdfff) continue;
+		if (out.length >= MAX_SEARCH_QUERY_LENGTH) break;
+		out += raw[i]!;
+	}
+	return out.trimEnd();
+}
+
+/** Clamp requested result counts to a safe integer in [1, max] (NaN -> default 5). */
+function clampCount(count: number, max: number): number {
+	if (Number.isNaN(count)) return Math.min(5, max);
+	return Math.min(max, Math.max(1, Math.floor(count)));
+}
+
+/** Prevent provider error echoes from surfacing the caller's API key. */
+function redactKey(text: string, apiKey: string): string {
+	return apiKey ? text.replaceAll(apiKey, "[redacted]") : text;
+}
+
 /** The tool-layer search gates are synchronous callbacks into the agent;
  *  the per-owner settings cache keeps them non-throwing under an async
  *  backend (and read-fresh after every settings write). */
@@ -42,38 +110,45 @@ export function tavilyProvider(apiKey: string, fetchFn: FetchLike = fetch): Sear
 	return {
 		id: "tavily",
 		async search(query: string, count: number): Promise<SearchHit[]> {
+			const normalized = normalizeSearchQuery(query);
+			if (!normalized) return [];
 			const resp = await fetchFn("https://api.tavily.com/search", {
 				method: "POST",
 				headers: {
 					"content-type": "application/json",
 					authorization: `Bearer ${apiKey}`,
 				},
-				body: JSON.stringify({ query, max_results: Math.min(count, 20) }),
+				body: JSON.stringify({ query: normalized, max_results: clampCount(count, 20) }),
 				signal: AbortSignal.timeout(30_000),
 			});
 			if (!resp.ok) {
 				const body = await resp.text();
 				// Their error body is {detail: {error: "…"}} — surface the
-				// message when present, else the raw slice.
+				// message when present, else the raw slice (redacting any echoed key).
 				let detail = body.slice(0, 200);
 				try {
 					const parsed = JSON.parse(body) as { detail?: { error?: string } };
-					if (parsed.detail?.error) detail = parsed.detail.error.slice(0, 200);
+					if (typeof parsed.detail?.error === "string" && parsed.detail.error) {
+						detail = parsed.detail.error.slice(0, 200);
+					}
 				} catch {
 					/* keep the raw slice */
 				}
-				throw new Error(`Tavily search API ${resp.status}: ${detail}`);
+				throw new Error(`Tavily search API ${resp.status}: ${redactKey(detail, apiKey)}`);
 			}
-			const data = (await resp.json()) as {
-				results?: Array<{ title?: string; url?: string; content?: string }>;
-			};
-			return (data.results ?? [])
-				.filter((r) => typeof r.url === "string" && r.url)
-				.map((r) => ({
-					title: r.title ?? r.url ?? "",
-					url: r.url ?? "",
-					snippet: (r.content ?? "").replace(/\n/g, " ").slice(0, 500),
-				}));
+			const data = await searchJson(resp, "Tavily");
+			if (!data || typeof data !== "object" || Array.isArray(data)) {
+				throw new Error("Tavily search API returned an invalid response");
+			}
+			const rawResults = (data as { results?: unknown }).results;
+			if (rawResults !== undefined && !Array.isArray(rawResults)) {
+				throw new Error("Tavily search API returned an invalid response");
+			}
+			return (rawResults ?? []).flatMap((result): SearchHit[] => {
+				if (!result || typeof result !== "object") return [];
+				const row = result as { title?: unknown; url?: unknown; content?: unknown };
+				return searchHit(row.title, row.url, row.content);
+			});
 		},
 	};
 }
@@ -86,9 +161,11 @@ export function braveProvider(apiKey: string, fetchFn: FetchLike = fetch): Searc
 	return {
 		id: "brave",
 		async search(query: string, count: number): Promise<SearchHit[]> {
+			const normalized = normalizeSearchQuery(query);
+			if (!normalized) return [];
 			const url = new URL("https://api.search.brave.com/res/v1/web/search");
-			url.searchParams.set("q", query);
-			url.searchParams.set("count", String(Math.min(count, 20)));
+			url.searchParams.set("q", normalized);
+			url.searchParams.set("count", String(clampCount(count, 20)));
 			const resp = await fetchFn(url.toString(), {
 				headers: {
 					accept: "application/json",
@@ -98,18 +175,25 @@ export function braveProvider(apiKey: string, fetchFn: FetchLike = fetch): Searc
 			});
 			if (!resp.ok) {
 				const body = await resp.text();
-				throw new Error(`Brave search API ${resp.status}: ${body.slice(0, 200)}`);
+				throw new Error(`Brave search API ${resp.status}: ${redactKey(body.slice(0, 200), apiKey)}`);
 			}
-			const data = (await resp.json()) as {
-				web?: { results?: Array<{ title?: string; url?: string; description?: string }> };
-			};
-			return (data.web?.results ?? [])
-				.filter((r) => typeof r.url === "string" && r.url)
-				.map((r) => ({
-					title: r.title ?? r.url ?? "",
-					url: r.url ?? "",
-					snippet: (r.description ?? "").replace(/\n/g, " ").slice(0, 500),
-				}));
+			const data = await searchJson(resp, "Brave");
+			if (!data || typeof data !== "object" || Array.isArray(data)) {
+				throw new Error("Brave search API returned an invalid response");
+			}
+			const web = (data as { web?: unknown }).web;
+			if (web !== undefined && (!web || typeof web !== "object" || Array.isArray(web))) {
+				throw new Error("Brave search API returned an invalid response");
+			}
+			const rawResults = web ? (web as { results?: unknown }).results : undefined;
+			if (rawResults !== undefined && !Array.isArray(rawResults)) {
+				throw new Error("Brave search API returned an invalid response");
+			}
+			return (rawResults ?? []).flatMap((result): SearchHit[] => {
+				if (!result || typeof result !== "object") return [];
+				const row = result as { title?: unknown; url?: unknown; description?: unknown };
+				return searchHit(row.title, row.url, row.description);
+			});
 		},
 	};
 }
@@ -130,10 +214,12 @@ export function exaProvider(apiKey: string, fetchFn: FetchLike = fetch): SearchP
 	return {
 		id: "exa",
 		async search(query: string, count: number): Promise<SearchHit[]> {
+			const normalized = normalizeSearchQuery(query);
+			if (!normalized) return [];
 			const resp = await fetchFn("https://api.exa.ai/search", {
 				method: "POST",
 				headers: { "content-type": "application/json", "x-api-key": apiKey },
-				body: JSON.stringify({ query, type: "auto", numResults: Math.min(100, Math.max(1, Math.floor(count))), contents: { highlights: true } }),
+				body: JSON.stringify({ query: normalized, type: "auto", numResults: clampCount(count, 100), contents: { highlights: true } }),
 				signal: AbortSignal.timeout(30_000),
 			});
 			if (!resp.ok) throw new Error(`Exa search API ${resp.status}`);
@@ -164,13 +250,15 @@ export function firecrawlProvider(apiKey: string, fetchFn: FetchLike = fetch): S
 	return {
 		id: "firecrawl",
 		async search(query: string, count: number): Promise<SearchHit[]> {
+			const normalized = normalizeSearchQuery(query);
+			if (!normalized) return [];
 			const resp = await fetchFn("https://api.firecrawl.dev/v2/search", {
 				method: "POST",
 				headers: {
 					"content-type": "application/json",
 					authorization: `Bearer ${apiKey}`,
 				},
-				body: JSON.stringify({ query, limit: Math.min(100, Math.max(1, Math.floor(count))) }),
+				body: JSON.stringify({ query: normalized, limit: clampCount(count, 100) }),
 				signal: AbortSignal.timeout(30_000),
 			});
 			if (!resp.ok) throw new Error(`Firecrawl search API ${resp.status}`);
@@ -197,10 +285,12 @@ export function ollamaProvider(apiKey: string, fetchFn: FetchLike = fetch): Sear
 	return {
 		id: "ollama",
 		async search(query: string, count: number): Promise<SearchHit[]> {
+			const normalized = normalizeSearchQuery(query);
+			if (!normalized) return [];
 			const resp = await fetchFn("https://ollama.com/api/web_search", {
 				method: "POST",
 				headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
-				body: JSON.stringify({ query, max_results: Math.min(10, Math.max(1, Math.floor(count))) }),
+				body: JSON.stringify({ query: normalized, max_results: clampCount(count, 10) }),
 				signal: AbortSignal.timeout(30_000),
 			});
 			if (!resp.ok) throw new Error(`Ollama search API ${resp.status}`);
@@ -259,11 +349,20 @@ export function resolveSearchEngineFor(
 ): SearchStatus & { key: string | null } {
 	const pinnedKey = pinned ? keys[pinned] ?? null : null;
 	if (pinned) {
+		const envVar = SEARCH_ENGINES.find((e) => e.id === pinned)?.envVar;
+		if (!envVar) {
+			return {
+				available: false,
+				engine: null,
+				reason: `search engine "${pinned}" is not supported`,
+				key: null,
+			};
+		}
 		if (!pinnedKey) {
 			return {
 				available: false,
 				engine: null,
-				reason: `search engine is set to "${pinned}" but its API key is missing — set the ${SEARCH_ENGINES.find((e) => e.id === pinned)?.envVar} key`,
+				reason: `search engine is set to "${pinned}" but its API key is missing — set the ${envVar} key`,
 				key: null,
 			};
 		}

@@ -9,12 +9,38 @@
  * pinned-engine-key-missing case).
  */
 
-import { searchStatus, ownerScoped } from "@/src/server";
+import { effectiveSettings, MAX_SEARCH_QUERY_LENGTH, ownerScoped, searchStatus } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
-async function GETHandler() {
-	return Response.json(searchStatus());
+const RESPONSE_HEADERS = {
+	"Cache-Control": "private, no-store",
+	"X-Content-Type-Options": "nosniff",
+};
+
+function badRequest(error: string): Response {
+	return Response.json({ error }, { status: 400, headers: RESPONSE_HEADERS });
+}
+
+async function GETHandler(request?: Request) {
+	if (request) {
+		let url: URL;
+		try {
+			url = new URL(request.url);
+		} catch {
+			return badRequest("Invalid request URL");
+		}
+		for (const q of url.searchParams.getAll("q")) {
+			if (q.includes("\0")) {
+				return badRequest("Query must not contain null bytes");
+			}
+			if (q.length > MAX_SEARCH_QUERY_LENGTH) {
+				return badRequest(`Query must be at most ${MAX_SEARCH_QUERY_LENGTH} characters`);
+			}
+		}
+	}
+	await effectiveSettings();
+	return Response.json(searchStatus(), { headers: RESPONSE_HEADERS });
 }
 
 // Tenancy: the body runs inside the caller's owner scope.
