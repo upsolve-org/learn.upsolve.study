@@ -21,11 +21,63 @@
  */
 import path from "node:path";
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import { baseDataRoot } from "../../config.ts";
 import { isOwnerId } from "./owner.ts";
-import { normalizeEmail, type SignupOutcome, type SignupRequest } from "./admission.ts";
+import type { SignupOutcome, SignupRequest } from "./admission.ts";
 
-export { normalizeEmail, isOperator, type SignupOutcome, type SignupRequest } from "./admission.ts";
+export type { SignupOutcome, SignupRequest } from "./admission.ts";
+
+/** Hard upper bound on queued unreviewed signups to prevent unbounded disk growth. */
+export const MAX_PENDING_SIGNUPS = 5_000;
+
+export type RequestSignupOutcome = SignupOutcome | "queue-full";
+
+const MAX_EMAIL_LENGTH = 254;
+const MAX_LOCAL_LENGTH = 64;
+const MAX_DOMAIN_LENGTH = 253;
+const MAX_DOMAIN_LABEL_LENGTH = 63;
+const RENAME_RETRY_MS = 100;
+
+function hasControlChar(value: string): boolean {
+	for (let i = 0; i < value.length; i++) {
+		const code = value.charCodeAt(i);
+		if (code <= 0x1f || code === 0x7f) return true;
+	}
+	return false;
+}
+
+/**
+ * Addresses are compared case-insensitively; stored lowercase.
+ * Enforces RFC 5321/1035 length bounds (<= 254 total, <= 64 local-part,
+ * <= 253 domain, 1..63 per label) and rejects ASCII control chars, CR/LF,
+ * and internal whitespace before anything reaches the queue or email layer.
+ */
+export function normalizeEmail(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	if (hasControlChar(value)) return undefined;
+	const email = value.trim().toLowerCase();
+	if (email.length < 3 || email.length > MAX_EMAIL_LENGTH) return undefined;
+	if (/\s/.test(email)) return undefined;
+	const at = email.indexOf("@");
+	if (at <= 0 || email.indexOf("@", at + 1) !== -1) return undefined;
+	const local = email.slice(0, at);
+	const domain = email.slice(at + 1);
+	if (local.length === 0 || local.length > MAX_LOCAL_LENGTH) return undefined;
+	if (domain.length < 3 || domain.length > MAX_DOMAIN_LENGTH) return undefined;
+	const labels = domain.split(".");
+	if (labels.length < 2) return undefined;
+	for (const label of labels) {
+		if (label.length === 0 || label.length > MAX_DOMAIN_LABEL_LENGTH) return undefined;
+	}
+	return email;
+}
+
+/** The operator: the only account that may open /admin. */
+export function isOperator(email: string | undefined, env: Record<string, string | undefined> = process.env): boolean {
+	const operator = normalizeEmail(env.ADMIN_EMAIL);
+	return Boolean(operator) && normalizeEmail(email) === operator;
+}
 
 /** Operator-level files: deliberately NOT under an owner root. */
 function admissionsFile(): string {
@@ -78,38 +130,74 @@ export function pilotUserAllowed(user: { id: string; email?: string }, _email = 
 	return admittedUser(user);
 }
 
+function renameRetryingSync(temp: string, file: string): void {
+	const deadline = Date.now() + RENAME_RETRY_MS;
+	for (let delay = 5; ; delay = Math.min(delay * 2, 40)) {
+		try {
+			fs.renameSync(temp, file);
+			return;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			const retryable = process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY");
+			if (!retryable || Date.now() >= deadline) throw error;
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+		}
+	}
+}
+
 function writeJson(file: string, value: unknown): void {
 	fs.mkdirSync(path.dirname(file), { recursive: true });
-	const temp = `${file}.${process.pid}.tmp`;
+	const temp = `${file}.tmp-${randomUUID()}`;
 	try {
 		// 0644, not 0600: these files hold no secrets, and they are written by
 		// whichever account runs the tool that approves a request (often root
 		// over SSH) while the SERVER reads them as its own user. A 0600 file
 		// would fail closed for the app with no visible error.
-		fs.writeFileSync(temp, `${JSON.stringify(value, null, "\t")}\n`, { mode: 0o644 });
-		fs.chmodSync(temp, 0o644);
-		fs.renameSync(temp, file);
-	} finally {
-		fs.rmSync(temp, { force: true });
+		const fd = fs.openSync(temp, "wx", 0o644);
+		try {
+			fs.fchmodSync(fd, 0o644);
+			fs.writeFileSync(fd, `${JSON.stringify(value, null, "\t")}\n`, "utf-8");
+			fs.fsyncSync(fd);
+		} finally {
+			fs.closeSync(fd);
+		}
+		renameRetryingSync(temp, file);
+	} catch (error) {
+		try {
+			fs.unlinkSync(temp);
+		} catch {
+			// Temp already renamed or absent.
+		}
+		throw error;
 	}
 }
 
-/** Pending signup requests, oldest first. */
+/** Pending signup requests, oldest first. Invalid/corrupt entries are ignored. */
 export function pendingSignups(): SignupRequest[] {
 	const raw = readJson<Partial<SignupsFile>>(signupsFile(), {});
 	const requests = Array.isArray(raw.requests) ? raw.requests : [];
-	return requests
-		.filter((r): r is SignupRequest => Boolean(r) && typeof r === "object" && typeof r.email === "string")
-		.sort((a, b) => a.requestedAt.localeCompare(b.requestedAt));
+	const byEmail = new Map<string, SignupRequest>();
+	for (const entry of requests) {
+		if (!entry || typeof entry !== "object") continue;
+		const email = normalizeEmail((entry as Partial<SignupRequest>).email);
+		const requestedAt = (entry as Partial<SignupRequest>).requestedAt;
+		if (!email || typeof requestedAt !== "string") continue;
+		const existing = byEmail.get(email);
+		if (!existing || requestedAt.localeCompare(existing.requestedAt) < 0) {
+			byEmail.set(email, { email, requestedAt });
+		}
+	}
+	return [...byEmail.values()].sort((a, b) => a.requestedAt.localeCompare(b.requestedAt));
 }
 
 /** Queue an address for review. Idempotent: a repeat request is not duplicated. */
-export function requestSignup(rawEmail: unknown): SignupOutcome | undefined {
+export function requestSignup(rawEmail: unknown): RequestSignupOutcome | undefined {
 	const email = normalizeEmail(rawEmail);
 	if (!email) return undefined;
 	if (admittedEmails().includes(email)) return "already-admitted";
 	const requests = pendingSignups();
 	if (requests.some((r) => r.email === email)) return "already-pending";
+	if (requests.length >= MAX_PENDING_SIGNUPS) return "queue-full";
 	requests.push({ email, requestedAt: new Date().toISOString() });
 	writeJson(signupsFile(), { version: 1, requests } satisfies SignupsFile);
 	return "queued";
