@@ -26,14 +26,21 @@ import { jobTools, type JobToolContext } from "./jobs.ts";
 import { proberGraphTools, type GraphToolContext } from "./graph.ts";
 import { activeProblemOf } from "../../core/native-messages.ts";
 import type { LhMessage } from "../../core/native-messages.ts";
+import type { MaybePromise } from "../../core/ports.ts";
 import { concludeResult, invalidInputResult, problemResult } from "../tool-execute.ts";
 import { healEncodedArguments, healToolRecord } from "./heal.ts";
 
 
+export type PracticeChatRecord = { messages: LhMessage[]; kind?: string };
+
 /** The record-reading context the gates need (the plan-tools idiom). */
 export interface PracticeToolContext {
 	chatId: string;
-	chatStore: { getChat(id: string): { messages: LhMessage[]; kind?: string } | null };
+	chatStore: { getChat(id: string): MaybePromise<PracticeChatRecord | null> };
+	/** Pre-loaded chat record (required when chatStore.getChat is async, e.g.
+	 *  PostgreSQL). When supplied (including `null`), createPracticeGate seeds
+	 *  directly from it without calling chatStore.getChat synchronously. */
+	initialRecord?: PracticeChatRecord | null;
 	/** The WHOLE-graph node list, read fresh per pose (owner round 9 — the
 	 *  mastery-trace contract): targets validate against every proposition,
 	 *  not just the session's picks, so pickless sessions and future
@@ -61,10 +68,26 @@ export interface PracticeGate {
 	problemActive: boolean;
 }
 
+function isPromiseLike<T>(value: MaybePromise<T>): value is Promise<T> {
+	return value !== null && typeof value === "object" && typeof (value as PromiseLike<T>).then === "function";
+}
+
 /** Seed the turn's gate from the record (result-aware activeProblemOf —
- *  only a cleanly-posed problem counts). */
+ *  only a cleanly-posed problem counts). When `initialRecord` is provided
+ *  (e.g. from an async PostgreSQL backend), seed directly from it without
+ *  calling `chatStore.getChat` synchronously. */
 export function createPracticeGate(ctx: PracticeToolContext): PracticeGate {
+	if (ctx.initialRecord !== undefined) {
+		return { problemActive: ctx.initialRecord ? activeProblemOf(ctx.initialRecord.messages) !== null : false };
+	}
 	const record = ctx.chatStore.getChat(ctx.chatId);
+	if (isPromiseLike(record)) {
+		// Observe any rejection so a miswired async store never leaks an
+		// unhandled rejection, and fail loudly instead of reading `.messages`
+		// off a Promise.
+		void Promise.resolve(record).then(undefined, () => {});
+		throw new Error("createPracticeGate requires initialRecord when chatStore.getChat is async");
+	}
 	return { problemActive: record ? activeProblemOf(record.messages) !== null : false };
 }
 

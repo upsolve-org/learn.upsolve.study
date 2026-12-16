@@ -35,7 +35,7 @@ import { fileAccessPolicy } from "./file-access.ts";
 import { resolveUploadedAttachmentPath } from "./attachments.ts";
 import { collectToolCallIds } from "./pi/call-ids.ts";
 import { providerEventNote } from "../agent/provider-events.ts";
-import { cachedSettings, effectiveSettings, stores } from "./stores.ts";
+import { cachedSettings, effectiveSettings, readPromptOverridesMap, stores } from "./stores.ts";
 import { getPluginAgentContributions, getPluginHost } from "./plugins.ts";
 import { preparePluginQuestionSubmission, reconcilePluginQuestionCompatibility, type QuestionTypeResolver } from "./plugin-questions.ts";
 import { searchAvailable, searchProvider } from "./search.ts";
@@ -483,9 +483,15 @@ export async function handleChatInput(
 		throw err;
 	}
 	const modelIdForCompaction = `${conversationEngine.model.provider}:${conversationEngine.model.id}`;
-	const contextWindow = (await catalogContextLimits()).get(modelIdForCompaction);
+	const [contextLimits, promptOverrides] = await Promise.all([
+		catalogContextLimits(),
+		readPromptOverridesMap(),
+	]);
+	const contextWindow = contextLimits.get(modelIdForCompaction);
 	const thresholdTokens = effectiveThresholdTokens(effective.compaction?.thresholdTokens, contextWindow);
-	const systemPromptTokens = Math.ceil(composeInstructions(record.kind === "practice" ? "practice" : "teacher").length / 4);
+	const systemPromptTokens = Math.ceil(
+		composeInstructions(record.kind === "practice" ? "practice" : "teacher", effective.agent.prompts, promptOverrides).length / 4,
+	);
 	const estimateModel = effective.compaction.includeReasoning ? conversationEngine.model : undefined;
 	const fitsSideContext = async (messages: readonly LhMessage[]) => {
 		const live = messages.filter((message) => (message as { role: string }).role !== "system");
@@ -854,6 +860,7 @@ export async function handleChatInput(
 		// point as the tool delta — the agent layer composes the system
 		// prompt fresh per turn, swapping in any enabled override segments.
 		promptSwitches: effective.agent.prompts,
+		promptOverrides,
 	};
 	// Practice tools run behind synchronous seams (gate seeding at agent
 	// construction, pi's prepareArguments, the atomic admission gate). An
@@ -874,9 +881,11 @@ export async function handleChatInput(
 			? createPracticeAgent(
 					{
 						chatId,
-						// The gate seeds from the turn's already-loaded record; the
-						// tools' sync seams never touch an async adapter directly.
-						chatStore: { getChat: () => record },
+						// The gate seeds from the turn's already-loaded record via
+						// initialRecord so an async chatStore adapter is never called
+						// synchronously at agent construction.
+						chatStore: stores.chatStore,
+						initialRecord: record,
 						// TARGET VALIDATION (owner round 9): targets validate against
 						// EVERY proposition, not just the session's picks. The nodes
 						// are read fresh once per turn above (the pose seam is sync).
@@ -1077,7 +1086,10 @@ export async function handleChatInput(
 				// fixtures; the service itself is pinned directly).
 				if (process.env.NODE_ENV !== "test" && !pendingSideBudgetError && (!requestCycle || requestCycle.dispatched))
 					kickCompaction(async () => {
-						const fresh = await effectiveSettings();
+						const [fresh, freshPromptOverrides] = await Promise.all([
+							effectiveSettings(),
+							readPromptOverridesMap(),
+						]);
 						const spec = resolveConversationSpec((await stores.chatStore.getChat(chatId))?.settings, fresh.models.strong);
 						if (!spec || !connectionBackgroundAllowed(spec.provider)) return null;
 						let kickEngine: PiEngine;
@@ -1096,7 +1108,9 @@ export async function handleChatInput(
 								fresh.compaction?.thresholdTokens,
 								(await catalogContextLimits()).get(kickModelId),
 							),
-							systemPromptTokens: Math.ceil(composeInstructions(freshRecord.kind === "practice" ? "practice" : "teacher").length / 4),
+							systemPromptTokens: Math.ceil(
+								composeInstructions(freshRecord.kind === "practice" ? "practice" : "teacher", fresh.agent.prompts, freshPromptOverrides).length / 4,
+							),
 						};
 					}, chatId);
 			},
