@@ -55,8 +55,69 @@ export function standardFontsDir(): string {
 	return path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "node_modules", "pdfjs-dist", "standard_fonts") + "/";
 }
 
+/** Hard byte ceiling for reading a PDF off disk (guards against OOM bombs). */
+export const MAX_PDF_FILE_BYTES = 50 * 1024 * 1024;
+/** Hard page-count ceiling for document triage/extract/search (guards against page-count bombs). */
+export const MAX_PDF_PAGES = 2_000;
+
+const MAX_PAGE_SPEC_CHARS = 4_096;
+const MAX_SEARCH_QUERY_CHARS = 500;
+const MAX_SEARCH_HITS = 500;
+const PDF_HEADER = Buffer.from("%PDF-", "ascii");
+const SINGLE_PAGE_RE = /^\d+$/;
+const PAGE_RANGE_RE = /^(\d+)\s*-\s*(\d+)$/;
+
+function hasPdfHeader(bytes: Uint8Array): boolean {
+	const limit = Math.min(bytes.byteLength, 1024);
+	if (limit < PDF_HEADER.length) return false;
+	const head = Buffer.from(bytes.buffer, bytes.byteOffset, limit);
+	return head.indexOf(PDF_HEADER) !== -1;
+}
+
+async function readBoundedPdfFile(filePath: string): Promise<Uint8Array> {
+	const handle = await fs.open(filePath, "r");
+	try {
+		const stat = await handle.stat();
+		if (!stat.isFile()) throw new Error("PDF path is not a regular file");
+		if (stat.size === 0) throw new Error("PDF file is empty");
+		if (stat.size > MAX_PDF_FILE_BYTES) {
+			throw new Error(`PDF file exceeds the ${Math.round(MAX_PDF_FILE_BYTES / (1024 * 1024))} MB size limit`);
+		}
+		const chunks: Buffer[] = [];
+		let total = 0;
+		while (true) {
+			const chunk = Buffer.alloc(Math.min(64 * 1024, MAX_PDF_FILE_BYTES + 1 - total));
+			const { bytesRead } = await handle.read(chunk);
+			if (!bytesRead) break;
+			total += bytesRead;
+			if (total > MAX_PDF_FILE_BYTES) {
+				throw new Error(`PDF file exceeds the ${Math.round(MAX_PDF_FILE_BYTES / (1024 * 1024))} MB size limit`);
+			}
+			chunks.push(chunk.subarray(0, bytesRead));
+		}
+		if (total === 0) throw new Error("PDF file is empty");
+		const buf = Buffer.concat(chunks, total);
+		const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+		if (!hasPdfHeader(bytes)) throw new Error("Invalid PDF structure (missing %PDF- header)");
+		return bytes;
+	} finally {
+		await handle.close();
+	}
+}
+
 async function openDocument(filePath: string) {
-	return openBytes(new Uint8Array(await fs.readFile(filePath)));
+	const bytes = await readBoundedPdfFile(filePath);
+	const opened = await openBytes(bytes);
+	if (!Number.isInteger(opened.doc.numPages) || opened.doc.numPages < 1) {
+		await opened.task.destroy().catch(() => {});
+		throw new Error("PDF has no readable pages");
+	}
+	if (opened.doc.numPages > MAX_PDF_PAGES) {
+		const count = opened.doc.numPages;
+		await opened.task.destroy().catch(() => {});
+		throw new Error(`PDF exceeds the ${MAX_PDF_PAGES}-page limit (${count} pages)`);
+	}
+	return opened;
 }
 
 type PdfLoadingTask = Pick<import("pdfjs-dist/legacy/build/pdf.mjs").PDFDocumentLoadingTask, "promise" | "destroy">;
@@ -133,62 +194,88 @@ function mathDensity(text: string): number {
 	return mathChars / Math.max(text.length, 1);
 }
 
+/** Validity + page-count probe: opens once, enforces size/page ceilings,
+ *  destroys the loading task cleanly, and returns the page count. */
+export async function probePdf(filePath: string): Promise<{ pageCount: number }> {
+	const { doc, task } = await openDocument(filePath);
+	try {
+		return { pageCount: doc.numPages };
+	} finally {
+		await task.destroy().catch(() => {});
+	}
+}
+
 /** Cheap validity probe: getDocument resolves only for parseable PDFs —
  *  no page walk, no text extraction (unlike pdfInfo). The reader's upfront
  *  unreadable-source gate; garbage files throw pdfjs's precise error. */
 export async function pdfProbe(filePath: string): Promise<void> {
-	const { task } = await openDocument(filePath);
-	await task.destroy();
+	await probePdf(filePath);
 }
 
 /** pdf_info: page count + per-page triage signals. ALWAYS run first. */
 export async function pdfInfo(filePath: string): Promise<PdfInfo> {
 	const pdfjs = await loadPdfjs(); // OPS constant for the operator-list scan
-	const { doc } = await openDocument(filePath);
-	const pages: PdfPageInfo[] = [];
-	let totalText = 0;
-	for (let i = 1; i <= doc.numPages; i++) {
-		const page = await doc.getPage(i);
-		const content = await page.getTextContent();
-		const text = itemsToText(content.items as unknown[]);
-		// count page images: paintImageXObject ops in the operator list
-		const ops = await page.getOperatorList();
-		let imageCount = 0;
-		for (const fn of ops.fnArray) {
-			if (fn === pdfjs.OPS.paintImageXObject) imageCount++;
+	const { doc, task } = await openDocument(filePath);
+	try {
+		const pages: PdfPageInfo[] = [];
+		let totalText = 0;
+		for (let i = 1; i <= doc.numPages; i++) {
+			const page = await doc.getPage(i);
+			const content = await page.getTextContent();
+			const text = itemsToText(content.items as unknown[]);
+			// count page images: paintImageXObject ops in the operator list
+			const ops = await page.getOperatorList();
+			let imageCount = 0;
+			for (const fn of ops.fnArray) {
+				if (fn === pdfjs.OPS.paintImageXObject) imageCount++;
+			}
+			totalText += text.length;
+			pages.push({
+				page: i,
+				text_length: text.length,
+				image_count: imageCount,
+				math_density: Math.round(mathDensity(text) * 10000) / 10000,
+			});
 		}
-		totalText += text.length;
-		pages.push({
-			page: i,
-			text_length: text.length,
-			image_count: imageCount,
-			math_density: Math.round(mathDensity(text) * 10000) / 10000,
-		});
+		return {
+			path: filePath,
+			page_count: doc.numPages,
+			mean_text_length: Math.round(totalText / Math.max(doc.numPages, 1)),
+			pages,
+		};
+	} finally {
+		await task.destroy().catch(() => {});
 	}
-	return {
-		path: filePath,
-		page_count: doc.numPages,
-		mean_text_length: Math.round(totalText / Math.max(doc.numPages, 1)),
-		pages,
-	};
 }
 
-/** Parse 'all' | '1-5' | '1,3,7' | '3' into a sorted 1-indexed page list. */
+/** Parse 'all' | '1-5' | '1,3,7' | '3' into a sorted 1-indexed page list.
+ *  Invalid tokens, negative/reversed ranges, and non-finite totals yield []. */
 export function parsePageSpec(spec: string, total: number): number[] {
-	const trimmed = spec.trim().toLowerCase();
-	if (trimmed === "all") return Array.from({ length: total }, (_, i) => i + 1);
+	if (typeof spec !== "string" || !Number.isFinite(total) || total < 1) return [];
+	const maxPage = Math.min(Math.floor(total), MAX_PDF_PAGES);
+	const trimmed = spec.trim();
+	if (!trimmed || trimmed.length > MAX_PAGE_SPEC_CHARS) return [];
+	if (trimmed.toLowerCase() === "all") return Array.from({ length: maxPage }, (_, i) => i + 1);
 	const pages = new Set<number>();
-	for (const part of spec.split(",")) {
+	for (const part of trimmed.split(",")) {
 		const p = part.trim();
 		if (!p) continue;
-		if (p.includes("-")) {
-			const [startRaw, endRaw] = p.split("-", 2) as [string, string];
-			const start = Math.max(1, parseInt(startRaw, 10));
-			const end = Math.min(total, parseInt(endRaw, 10));
+		const rangeMatch = PAGE_RANGE_RE.exec(p);
+		if (rangeMatch) {
+			const rawStart = Number(rangeMatch[1]);
+			const rawEnd = Number(rangeMatch[2]);
+			if (!Number.isSafeInteger(rawStart) || !Number.isSafeInteger(rawEnd)) continue;
+			if (rawEnd < 1 || rawStart > maxPage || rawStart > rawEnd) continue;
+			const start = Math.max(1, rawStart);
+			const end = Math.min(maxPage, rawEnd);
 			for (let pg = start; pg <= end; pg++) pages.add(pg);
-		} else {
-			const pg = parseInt(p, 10);
-			if (pg >= 1 && pg <= total) pages.add(pg);
+			if (pages.size >= maxPage) break;
+		} else if (SINGLE_PAGE_RE.test(p)) {
+			const pg = Number(p);
+			if (Number.isSafeInteger(pg) && pg >= 1 && pg <= maxPage) {
+				pages.add(pg);
+				if (pages.size >= maxPage) break;
+			}
 		}
 	}
 	return [...pages].sort((a, b) => a - b);
@@ -258,11 +345,15 @@ function pageMarkdown(page: PdfPage): string {
 
 /** pdf_extract: Markdown of the requested pages, `--- Page N ---` headed. */
 export async function pdfExtract(filePath: string, pageSpec: string): Promise<string> {
-	const { doc } = await openDocument(filePath);
-	const pages = parsePageSpec(pageSpec, doc.numPages);
-	if (pages.length === 0) return "No pages selected — page spec matched nothing.";
-	const converted = await documentToMarkdown(doc, pages);
-	return converted.map((page) => `--- Page ${page.number} ---\n${pageMarkdown(page)}`).join("\n");
+	const { doc, task } = await openDocument(filePath);
+	try {
+		const pages = parsePageSpec(pageSpec, doc.numPages);
+		if (pages.length === 0) return "No pages selected — page spec matched nothing.";
+		const converted = await documentToMarkdown(doc, pages);
+		return converted.map((page) => `--- Page ${page.number} ---\n${pageMarkdown(page)}`).join("\n");
+	} finally {
+		await task.destroy().catch(() => {});
+	}
 }
 
 export interface PdfSearchHit {
@@ -270,6 +361,71 @@ export interface PdfSearchHit {
 	line: number;
 	/** contextLines around the hit, `>>>` marking the hit line. */
 	context: string;
+}
+
+/** Conservative linear-time check for nested quantifiers (`(a+)+`, `([a-z]+)*`)
+ *  and quantified alternations (`(a|aa)+`) that can cause exponential ReDoS
+ *  backtracking on model-chosen search queries. */
+function hasNestedQuantifier(pattern: string): boolean {
+	const groupStack: Array<{ hasRepeat: boolean; hasAlt: boolean }> = [];
+	let inCharClass = false;
+	const isRepeatToken = (idx: number): { repeat: boolean; end: number } => {
+		const ch = pattern[idx];
+		if (ch === "+" || ch === "*") return { repeat: true, end: idx };
+		if (ch === "{") {
+			const close = pattern.indexOf("}", idx + 1);
+			if (close !== -1) {
+				const body = pattern.slice(idx + 1, close);
+				const match = /^(\d+)(?:,(\d*))?$/.exec(body);
+				if (match) {
+					const min = Number(match[1]);
+					const max = match[2] === undefined ? min : match[2] === "" ? Infinity : Number(match[2]);
+					return { repeat: max > 1, end: close };
+				}
+			}
+		}
+		return { repeat: false, end: idx };
+	};
+
+	for (let i = 0; i < pattern.length; i++) {
+		const ch = pattern[i]!;
+		if (ch === "\\") {
+			i++;
+			continue;
+		}
+		if (inCharClass) {
+			if (ch === "]") inCharClass = false;
+			continue;
+		}
+		if (ch === "[") {
+			inCharClass = true;
+			continue;
+		}
+		if (ch === "(") {
+			groupStack.push({ hasRepeat: false, hasAlt: false });
+			continue;
+		}
+		if (ch === "|") {
+			if (groupStack.length > 0) groupStack[groupStack.length - 1]!.hasAlt = true;
+			continue;
+		}
+		if (ch === ")") {
+			const group = groupStack.pop() ?? { hasRepeat: false, hasAlt: false };
+			const next = isRepeatToken(i + 1);
+			if ((group.hasRepeat || group.hasAlt) && next.repeat) return true;
+			if ((group.hasRepeat || next.repeat) && groupStack.length > 0) {
+				groupStack[groupStack.length - 1]!.hasRepeat = true;
+			}
+			if (next.repeat) i = next.end;
+			continue;
+		}
+		const rep = isRepeatToken(i);
+		if (rep.repeat) {
+			if (groupStack.length > 0) groupStack[groupStack.length - 1]!.hasRepeat = true;
+			i = rep.end;
+		}
+	}
+	return false;
 }
 
 /** pdf_search: keyword/regex across all pages with context lines.
@@ -280,37 +436,57 @@ export async function pdfSearch(
 	query: string,
 	opts?: { contextLines?: number; literal?: boolean },
 ): Promise<{ hits: PdfSearchHit[]; pageTexts: Map<number, string> }> {
-	const contextLines = opts?.contextLines ?? 3;
-	const { doc } = await openDocument(filePath);
+	if (typeof query !== "string" || query.length === 0) {
+		throw new Error("Search query must not be empty");
+	}
+	if (query.length > MAX_SEARCH_QUERY_CHARS) {
+		throw new Error(`Invalid regex: query exceeds ${MAX_SEARCH_QUERY_CHARS} characters`);
+	}
+	const rawContext = opts?.contextLines;
+	const contextLines = typeof rawContext === "number" && Number.isFinite(rawContext)
+		? Math.max(0, Math.min(20, Math.floor(rawContext)))
+		: 3;
+
 	let pattern: RegExp;
 	if (opts?.literal) {
 		pattern = new RegExp(escapeRegex(query), "i");
 	} else {
+		if (hasNestedQuantifier(query)) {
+			throw new Error("Invalid regex: nested quantifiers are not allowed (use literal=true or simplify the pattern)");
+		}
 		try {
 			pattern = new RegExp(query, "i");
 		} catch (err) {
 			throw new Error(`Invalid regex: ${(err as Error).message}`);
 		}
 	}
-	const hits: PdfSearchHit[] = [];
-	const pageTexts = new Map<number, string>();
-	for (const page of await documentToMarkdown(doc)) {
-		const i = page.number;
-		const text = pageMarkdown(page);
-		pageTexts.set(i, text);
-		const lines = text.split("\n");
-		for (let ln = 0; ln < lines.length; ln++) {
-			if (!pattern.test(lines[ln]!)) continue;
-			const start = Math.max(0, ln - contextLines);
-			const end = Math.min(lines.length, ln + contextLines + 1);
-			const context = lines
-				.slice(start, end)
-				.map((l, j) => `${start + j === ln ? ">>>" : "   "} ${l}`)
-				.join("\n");
-			hits.push({ page: i, line: ln + 1, context });
+
+	const { doc, task } = await openDocument(filePath);
+	try {
+		const hits: PdfSearchHit[] = [];
+		const pageTexts = new Map<number, string>();
+		for (const page of await documentToMarkdown(doc)) {
+			const i = page.number;
+			const text = pageMarkdown(page);
+			pageTexts.set(i, text);
+			if (hits.length >= MAX_SEARCH_HITS) continue;
+			const lines = text.split("\n");
+			for (let ln = 0; ln < lines.length; ln++) {
+				if (!pattern.test(lines[ln]!)) continue;
+				const start = Math.max(0, ln - contextLines);
+				const end = Math.min(lines.length, ln + contextLines + 1);
+				const context = lines
+					.slice(start, end)
+					.map((l, j) => `${start + j === ln ? ">>>" : "   "} ${l}`)
+					.join("\n");
+				hits.push({ page: i, line: ln + 1, context });
+				if (hits.length >= MAX_SEARCH_HITS) break;
+			}
 		}
+		return { hits, pageTexts };
+	} finally {
+		await task.destroy().catch(() => {});
 	}
-	return { hits, pageTexts };
 }
 
 function escapeRegex(s: string): string {
