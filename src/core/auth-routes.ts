@@ -36,18 +36,33 @@ export function signInCallbackPath(pathname: string): boolean {
 	return pathname === CALLBACK_PATH;
 }
 
+function hasControlChar(value: string): boolean {
+	for (let i = 0; i < value.length; i++) {
+		const code = value.charCodeAt(i);
+		if (code <= 0x1f || code === 0x7f) return true;
+	}
+	return false;
+}
+
 /**
  * The post-login return target. Only a same-origin absolute path survives:
- * no scheme, no host, no protocol-relative `//host`, no backslash tricks
- * (`/\evil.com` becomes `//evil.com` in a browser).
+ * no scheme, no host, no protocol-relative `//host` (including after dot-segment
+ * normalization like `/.//evil.com` or `/a/..//evil.com`), no control characters,
+ * and no backslash tricks (`/\evil.com` becomes `//evil.com` in a browser).
  */
 export function safeReturnPath(candidate: string | null | undefined, fallback = "/"): string {
 	if (!candidate) return fallback;
+	if (hasControlChar(candidate)) return fallback;
 	const raw = candidate.trim();
-	if (!raw.startsWith("/") || raw.startsWith("//")) return fallback;
-	if (raw.includes("\\") || raw.includes("\n") || raw.includes("\r")) return fallback;
-	const target = new URL(raw, "http://local.invalid");
+	if (!raw.startsWith("/") || raw.startsWith("//") || raw.includes("\\")) return fallback;
+	let target: URL;
+	try {
+		target = new URL(raw, "http://local.invalid");
+	} catch {
+		return fallback;
+	}
 	if (target.origin !== "http://local.invalid") return fallback;
+	if (!target.pathname.startsWith("/") || target.pathname.startsWith("//")) return fallback;
 	return `${target.pathname}${target.search}${target.hash}`;
 }
 
