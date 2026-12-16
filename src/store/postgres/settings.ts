@@ -18,7 +18,11 @@ export function createPostgresSettingsStore(pool: Pool): SettingsStore {
 				[pgOwner()],
 			);
 			if (!rows[0]) return null; // first boot — all factory defaults
-			return sanitizeUserSettings(rows[0].settings);
+			let raw = rows[0].settings;
+			if (typeof raw === "string") {
+				try { raw = JSON.parse(raw); } catch { return null; }
+			}
+			return sanitizeUserSettings(raw);
 		},
 
 		async writeSettings(settings: UserSettings) {

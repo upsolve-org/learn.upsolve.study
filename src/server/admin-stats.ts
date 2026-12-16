@@ -9,6 +9,7 @@ import type { Pool } from "pg";
 import {
 	buildAdminStats,
 	emptyTokenBreakdown,
+	rangeCutoffMs,
 	type AdminStatsChatRow,
 	type AdminStatsJobRow,
 	type AdminStatsRange,
@@ -53,12 +54,16 @@ function parseJsonField<T>(value: T | string | null | undefined): T | null {
 	return value;
 }
 
-export async function getAdminStats(range: AdminStatsRange = "all", pool?: Pool): Promise<AdminStatsSnapshot> {
+export async function getAdminStats(
+	range: AdminStatsRange = "all",
+	pool?: Pool,
+	nowMs = Date.now(),
+): Promise<AdminStatsSnapshot> {
 	if (!pool && !hasDatabaseUrl()) {
 		return {
 			available: false,
 			range,
-			generatedAt: new Date().toISOString(),
+			generatedAt: new Date(nowMs).toISOString(),
 			totals: {
 				users: 0,
 				activeUsers: 0,
@@ -70,12 +75,27 @@ export async function getAdminStats(range: AdminStatsRange = "all", pool?: Pool)
 	}
 
 	const db = pool ?? getPgPool();
+	const cutoffMs = rangeCutoffMs(range, nowMs);
+	const cutoffIso = cutoffMs === null ? null : new Date(cutoffMs).toISOString();
+
 	const [usersRes, chatsRes, jobsRes] = await Promise.all([
 		db.query<UserDbRow>('SELECT id, email FROM "user"'),
-		db.query<ChatDbRow>(
-			"SELECT owner_id, created_at, updated_at, record->'turns' AS turns, record->'extractions' AS extractions FROM chats",
-		),
-		db.query<JobDbRow>("SELECT owner_id, updated_at, payload->'usage' AS usage FROM jobs WHERE payload ? 'usage'"),
+		cutoffIso === null
+			? db.query<ChatDbRow>(
+					"SELECT owner_id, created_at, updated_at, record->'turns' AS turns, record->'extractions' AS extractions FROM chats",
+				)
+			: db.query<ChatDbRow>(
+					"SELECT owner_id, created_at, updated_at, record->'turns' AS turns, record->'extractions' AS extractions FROM chats WHERE updated_at >= $1 OR created_at >= $1",
+					[cutoffIso],
+				),
+		cutoffIso === null
+			? db.query<JobDbRow>(
+					"SELECT owner_id, updated_at, payload->'usage' AS usage FROM jobs WHERE payload ? 'usage'",
+				)
+			: db.query<JobDbRow>(
+					"SELECT owner_id, updated_at, payload->'usage' AS usage FROM jobs WHERE payload ? 'usage' AND updated_at >= $1",
+					[cutoffIso],
+				),
 	]);
 
 	const chats: AdminStatsChatRow[] = chatsRes.rows.map((row) => ({
@@ -100,5 +120,6 @@ export async function getAdminStats(range: AdminStatsRange = "all", pool?: Pool)
 			jobs,
 		},
 		range,
+		nowMs,
 	);
 }

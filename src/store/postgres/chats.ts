@@ -31,6 +31,7 @@ import type { LhMessage } from "../../core/native-messages.ts";
 import { activeProblemOf, danglingQuestionOf } from "../../core/native-messages.ts";
 import { phaseAt3Lh, type Phase3 } from "../../core/phases.ts";
 import { pgOwner } from "./owner.ts";
+import { withTx } from "./tx.ts";
 import { extForMime, ownerBlobKey } from "../blobs-key.ts";
 
 interface ChatMetaRow {
@@ -135,24 +136,6 @@ async function persistRecord(client: PoolClient, owner: string, record: ChatReco
 	);
 }
 
-/** BEGIN / work / COMMIT with a rollback on any failure. The caller never
- *  sees a half-written record, and a rejected transaction releases its
- *  client back to the pool in every path. */
-async function withTx<T>(pool: Pool, fn: (client: PoolClient) => Promise<T>): Promise<T> {
-	const client = await pool.connect();
-	try {
-		await client.query("BEGIN");
-		const result = await fn(client);
-		await client.query("COMMIT");
-		return result;
-	} catch (error) {
-		await client.query("ROLLBACK");
-		throw error;
-	} finally {
-		client.release();
-	}
-}
-
 async function loadLocked(client: PoolClient, owner: string, id: string): Promise<ChatRecord | null> {
 	const { rows } = await client.query<ChatFullRow>(
 		`SELECT ${META_COLUMNS}, record FROM chats WHERE owner_id = $1 AND id = $2 FOR UPDATE`,
@@ -204,10 +187,17 @@ export function createPostgresChatStore(pool: Pool, options?: PostgresChatStoreO
 
 		async getChat(id) {
 			const owner = pgOwner();
-			const { rows } = await pool.query<ChatFullRow>(
-				`SELECT ${META_COLUMNS}, record FROM chats WHERE owner_id = $1 AND id = $2`,
-				[owner, id],
-			);
+			const [{ rows }, { rows: snapshots }] = await Promise.all([
+				pool.query<ChatFullRow>(
+					`SELECT ${META_COLUMNS}, record FROM chats WHERE owner_id = $1 AND id = $2`,
+					[owner, id],
+				),
+				pool.query<SnapshotRow>(
+					`SELECT snapshot_id, mime_type, data, blob_key, width, height
+					   FROM chat_image_snapshots WHERE owner_id = $1 AND chat_id = $2`,
+					[owner, id],
+				),
+			]);
 			const row = rows[0];
 			if (!row) return null;
 			const record = parseRecord(row.record);
@@ -218,27 +208,30 @@ export function createPostgresChatStore(pool: Pool, options?: PostgresChatStoreO
 				return null;
 			}
 			const merged = overlayMeta(record, row);
-			const { rows: snapshots } = await pool.query<SnapshotRow>(
-				`SELECT snapshot_id, mime_type, data, blob_key, width, height
-				   FROM chat_image_snapshots WHERE owner_id = $1 AND chat_id = $2`,
-				[owner, id],
-			);
 			if (snapshots.length > 0) {
+				const resolved = await Promise.all(
+					snapshots.map(async (snap): Promise<[string, ImageSnapshot] | null> => {
+						// Legacy rows carry inline base64; offloaded rows carry a blob key.
+						let data = snap.data;
+						if (data === null && snap.blob_key && options?.blobStore) {
+							const blob = await options.blobStore.get(snap.blob_key);
+							if (blob) data = Buffer.from(blob.body).toString("base64");
+						}
+						if (data === null) return null; // a missing blob cannot be rendered
+						return [
+							snap.snapshot_id,
+							{
+								mimeType: snap.mime_type as ImageSnapshot["mimeType"],
+								data,
+								width: snap.width,
+								height: snap.height,
+							},
+						];
+					}),
+				);
 				const images: Record<string, ImageSnapshot> = {};
-				for (const snap of snapshots) {
-					// Legacy rows carry inline base64; offloaded rows carry a blob key.
-					let data = snap.data;
-					if (data === null && snap.blob_key && options?.blobStore) {
-						const blob = await options.blobStore.get(snap.blob_key);
-						if (blob) data = Buffer.from(blob.body).toString("base64");
-					}
-					if (data === null) continue; // a missing blob cannot be rendered
-					images[snap.snapshot_id] = {
-						mimeType: snap.mime_type as ImageSnapshot["mimeType"],
-						data,
-						width: snap.width,
-						height: snap.height,
-					};
+				for (const entry of resolved) {
+					if (entry) images[entry[0]] = entry[1];
 				}
 				if (Object.keys(images).length > 0) merged.imageSnapshots = images;
 				else delete merged.imageSnapshots;
@@ -288,8 +281,18 @@ export function createPostgresChatStore(pool: Pool, options?: PostgresChatStoreO
 			}
 			const owner = pgOwner();
 			await withTx(pool, async (client) => {
-				const record = await loadLocked(client, owner, id);
-				if (!record) throw new Error(`Chat not found: ${id}`);
+				// Lock only the lightweight version column — avoid dragging the full
+				// transcript JSONB out of Postgres just to guard snapshot inserts.
+				const { rows } = await client.query<{ version?: number }>(
+					"SELECT version FROM chats WHERE owner_id = $1 AND id = $2 FOR UPDATE",
+					[owner, id],
+				);
+				const row = rows[0];
+				if (!row) throw new Error(`Chat not found: ${id}`);
+				if (typeof row.version === "number" && row.version > CURRENT_CHAT_VERSION) {
+					console.error(`[chat ${id}] record stamped with schema version ${row.version} > ${CURRENT_CHAT_VERSION} — this app build is older; refusing to read it`);
+					throw new Error(`Chat not found: ${id}`);
+				}
 				// A snapshot is immutable by its SHA-256 identity: a repeat is
 				// a no-op, and the picture never bumps conversation activity.
 				if (options?.blobStore && options.offloadSnapshots) {

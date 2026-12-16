@@ -9,7 +9,7 @@
  * their ledger.
  */
 
-import type { Pool, PoolClient } from "pg";
+import type { Pool } from "pg";
 import type { GraphStore } from "../../core/ports.ts";
 import type {
 	CoverageEntry,
@@ -21,8 +21,11 @@ import type {
 	SessionCheckpoint,
 } from "../../core/contracts.ts";
 import { pgOwner } from "./owner.ts";
+import { withTx } from "./tx.ts";
 
 type LedgerKey = "nodes" | "chains" | "checkpoints" | "coverage";
+
+const LEDGER_KEYS: readonly LedgerKey[] = ["nodes", "chains", "checkpoints", "coverage"];
 
 const LEDGER_TABLE: Record<LedgerKey, string> = {
 	nodes: "graph_nodes",
@@ -37,21 +40,6 @@ function payload<T>(value: unknown): T | null {
 		try { return JSON.parse(value) as T; } catch { return null; }
 	}
 	return value && typeof value === "object" ? (value as T) : null;
-}
-
-async function withTx<T>(pool: Pool, fn: (client: PoolClient) => Promise<T>): Promise<T> {
-	const client = await pool.connect();
-	try {
-		await client.query("BEGIN");
-		const result = await fn(client);
-		await client.query("COMMIT");
-		return result;
-	} catch (error) {
-		await client.query("ROLLBACK");
-		throw error;
-	} finally {
-		client.release();
-	}
 }
 
 export function createPostgresGraphStore(pool: Pool): GraphStore {
@@ -191,22 +179,29 @@ export function createPostgresGraphStore(pool: Pool): GraphStore {
 		async rewriteLedgers(next) {
 			const owner = pgOwner();
 			await withTx(pool, async (client) => {
-				for (const key of Object.keys(next) as LedgerKey[]) {
-					const table = LEDGER_TABLE[key];
-					if (!table) continue;
-					await client.query(`DELETE FROM ${table} WHERE owner_id = $1`, [owner]);
+				// Canonical order prevents cross-ledger lock inversions under concurrency.
+				for (const key of LEDGER_KEYS) {
 					const records = next[key];
-					for (const record of records ?? []) {
-						// checkpoints/coverage key on chat_id; nodes/chains on id.
-						const keyValue = key === "checkpoints" || key === "coverage"
-							? (record as { chatId?: string }).chatId ?? ""
-							: (record as { id?: string }).id ?? "";
-						const keyColumn = key === "checkpoints" || key === "coverage" ? "chat_id" : "id";
-						await client.query(
-							`INSERT INTO ${table} (owner_id, ${keyColumn}, payload) VALUES ($1, $2, $3::jsonb)`,
-							[owner, keyValue, JSON.stringify(record)],
-						);
-					}
+					if (records === undefined) continue;
+					const table = LEDGER_TABLE[key];
+					await client.query(`DELETE FROM ${table} WHERE owner_id = $1`, [owner]);
+					if (records.length === 0) continue;
+					// checkpoints/coverage key on chat_id; nodes/chains on id.
+					const isChatKeyed = key === "checkpoints" || key === "coverage";
+					const keyColumn = isChatKeyed ? "chat_id" : "id";
+					const keys = records.map((record) =>
+						isChatKeyed
+							? ((record as { chatId?: string }).chatId ?? "")
+							: ((record as { id?: string }).id ?? ""),
+					);
+					const payloads = records.map((record) => JSON.stringify(record));
+					await client.query(
+						`INSERT INTO ${table} (owner_id, ${keyColumn}, payload)
+						 SELECT $1, k, p
+						   FROM unnest($2::text[], $3::jsonb[]) WITH ORDINALITY AS t(k, p, ord)
+						  ORDER BY ord ASC`,
+						[owner, keys, payloads],
+					);
 				}
 			});
 		},

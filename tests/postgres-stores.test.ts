@@ -164,7 +164,10 @@ describe("createPostgresStores", () => {
 		const calls = pool.clients[0]!.map((c) => c.sql);
 		assert.equal(calls[0], "BEGIN");
 		assert.ok(calls.includes("DELETE FROM graph_nodes WHERE owner_id = $1"));
-		assert.equal(calls.filter((sql) => sql.startsWith("INSERT INTO graph_nodes")).length, 2);
+		const inserts = pool.clients[0]!.filter((c) => c.sql.startsWith("INSERT INTO graph_nodes"));
+		assert.equal(inserts.length, 1, "batches all rewritten rows into one parameterized INSERT");
+		assert.deepEqual(inserts[0]!.params[1], ["n1", "n2"]);
+		assert.equal((inserts[0]!.params[2] as string[]).length, 2);
 		assert.equal(calls.at(-1), "COMMIT");
 	});
 

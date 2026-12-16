@@ -23,7 +23,7 @@ export function createPostgresThemeStore(pool: Pool): ThemeStore {
 	return {
 		async listThemes() {
 			const { rows } = await pool.query<{ id: string; theme: unknown }>(
-				"SELECT id, theme FROM user_themes WHERE owner_id = $1",
+				"SELECT id, theme FROM user_themes WHERE owner_id = $1 ORDER BY id ASC",
 				[pgOwner()],
 			);
 			return rows
