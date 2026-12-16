@@ -1,6 +1,6 @@
 "use client";
 
-import { useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowRight, CornerDownLeft, GripVertical, MessageCircleQuestion, Mic, Pin, PinOff, Square, X } from "lucide-react";
 import { actionForBinding, collectCitations, eventBinding, SIDE_QUOTE_MAX_CHARS, SIDE_QUESTION_MAX_CHARS, type TextSelector, type TutorCitation } from "@/src/core";
 import { rmsToMeter, type DictationPhase } from "./dictation";
@@ -74,7 +74,17 @@ export function SideThreadBody({ state, chatId, draft, readDraft, dictation, onD
 	state: SideThreadState; chatId?: string; onDragStart?: (event: React.PointerEvent<HTMLElement>) => void;
 } & SideThreadHandlers) {
 	const controller = useOptionalInteractionLayers();
+	const dictationErrorId = useId();
 	const [question, setQuestion] = useState(draft || state.failedQuestion || "");
+	const last = state.messages.at(-1);
+	const [retrying, setRetrying] = useState(false);
+	const [retryError, setRetryError] = useState<string | null>(null);
+	const retryingRef = useRef(false);
+	const threadIdRef = useRef(state.threadId);
+	threadIdRef.current = state.threadId;
+	useEffect(() => {
+		setRetryError(null);
+	}, [state.threadId, state.answering, state.messages.length, last?.id, last?.error]);
 	const draftRef = useRef(question);
 	const draftWriter = useRef(onDraftChange); draftWriter.current = onDraftChange;
 	const changeDraft = (text: string) => { draftRef.current = text; setQuestion(text); draftWriter.current?.(text); };
@@ -101,9 +111,28 @@ export function SideThreadBody({ state, chatId, draft, readDraft, dictation, onD
 		// React commits its new prop. Never submit the pre-flush local text.
 		const sent = readDraft?.() ?? draftRef.current;
 		if (!sent.trim()) return;
+		setRetryError(null);
 		if (await onAsk(sent) && (readDraft?.() ?? draftRef.current) === sent) changeDraft("");
 	};
-	const last = state.messages.at(-1);
+	const retry = async () => {
+		if (state.answering || retryingRef.current || !isInteractionScopeEligible(inputRef.current, controller)) return;
+		const threadId = state.threadId;
+		retryingRef.current = true;
+		setRetrying(true);
+		setRetryError(null);
+		try {
+			const ok = await onAsk("", true);
+			if (!ok && threadIdRef.current === threadId) setRetryError("The side answer retry failed.");
+		} catch (error) {
+			if (threadIdRef.current === threadId) {
+				const message = error instanceof Error ? error.message : String(error);
+				setRetryError(message || "The side answer retry failed.");
+			}
+		} finally {
+			retryingRef.current = false;
+			setRetrying(false);
+		}
+	};
 	return (
 		<div className="flex min-h-0 flex-1 flex-col gap-3" data-testid="side-thread" onKeyDown={(event) => {
 				if (!isInteractionScopeEligible(event.currentTarget, controller)) return;
@@ -138,9 +167,9 @@ export function SideThreadBody({ state, chatId, draft, readDraft, dictation, onD
 				{state.answering && <div data-testid="side-streaming-answer" className="text-sm">
 					{state.streamText ? <MessageResponse>{state.streamText}</MessageResponse> : <BrailleSpinner label="Answering" />}
 				</div>}
-				{state.error && <p role="alert" className="text-xs text-destructive">{state.error}</p>}
+				{(state.error ?? (!state.answering ? retryError : null)) && <p role="alert" className="text-xs text-destructive">{state.error ?? retryError}</p>}
 				{!state.answering && (last?.role === "user" || (last?.role === "assistant" && last.error !== undefined)) && (
-					<button type="button" className="self-start font-ui text-xs text-muted-foreground hover:text-foreground" onClick={() => void onAsk("", true)}>Retry answer</button>
+					<button type="button" disabled={retrying} className="self-start font-ui text-xs text-muted-foreground hover:text-foreground disabled:opacity-40" onClick={() => void retry()}>Retry answer</button>
 				)}
 			</div>
 			<div className="flex flex-col gap-1.5 font-prose">
@@ -148,7 +177,7 @@ export function SideThreadBody({ state, chatId, draft, readDraft, dictation, onD
 					Go to current step <ArrowRight aria-hidden="true" className="size-3.5" />
 				</button>}
 				{state.pendingPassage && <Passage text={state.pendingPassage.text} chatId={chatId} sourceMessageId={state.pendingPassage.sourceMessageId} selector={state.pendingPassage.selector} />}
-				{dictation?.error && <p role="alert" className="font-ui text-xs text-destructive">{dictation.error}</p>}
+				{dictation?.error && <p id={dictationErrorId} role="alert" className="font-ui text-xs text-destructive">{dictation.error}</p>}
 				<div className="flex items-end gap-1.5">
 					<div data-testid="side-composer-surface" className="relative min-w-0 flex-1 rounded-[10px] border bg-card focus-within:border-primary/50">
 					<Textarea ref={inputRef} aria-label="Side question" data-testid="side-thread-input" className="min-h-9 resize-none border-0 bg-transparent pr-14 font-prose text-sm shadow-none focus-visible:ring-0 dark:bg-transparent" rows={1}
@@ -162,6 +191,7 @@ export function SideThreadBody({ state, chatId, draft, readDraft, dictation, onD
 						{dictation.phase === "recording" && <SideInputMeter levelRef={dictation.levelRef} />}
 						<button type="button" data-testid="side-dictation-toggle"
 						aria-label={dictation.active ? "Stop side dictation" : "Start side dictation"} aria-pressed={dictation.active}
+						aria-describedby={dictation.error ? dictationErrorId : undefined}
 						title={dictation.error ?? (dictation.active ? "Stop side dictation" : "Dictate side question")}
 						disabled={dictation.blocked || dictation.phase === "stopping"} onClick={dictation.toggle}
 						className={`flex size-7 items-center justify-center rounded-md transition-colors disabled:opacity-40 ${dictation.active ? "bg-error/15 text-error" : "text-muted-foreground hover:bg-accent hover:text-foreground"}`}>
