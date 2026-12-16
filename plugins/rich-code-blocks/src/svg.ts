@@ -3,6 +3,10 @@ import { prepareInk } from "./appearance.ts";
 
 const NS = "http://www.w3.org/2000/svg";
 const ELEMENTS = new Set(["svg", "g", "defs", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "text", "tspan", "title", "desc", "clipPath", "mask", "linearGradient", "radialGradient", "stop", "marker", "pattern", "use"]);
+const HREF_ELEMENTS = new Set(["use", "linearGradient", "radialGradient", "pattern"]);
+const URL_REF_ATTRIBUTES = ["fill", "stroke", "clip-path", "mask", "marker-start", "marker-mid", "marker-end"] as const;
+const MAX_SVG_DEPTH = 128;
+const MAX_SVG_NODES = 50_000;
 const NUMERIC = new Set(["x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "r", "rx", "ry", "width", "height", "dx", "dy", "stroke-width", "stroke-dashoffset", "font-size", "letter-spacing", "word-spacing", "offset", "markerWidth", "markerHeight", "refX", "refY"]);
 const ENUMS: Record<string, readonly string[]> = {
   "stroke-linecap": ["butt", "round", "square"], "stroke-linejoin": ["miter", "round", "bevel"],
@@ -36,7 +40,8 @@ function viewBox(value: string): string | undefined {
  */
 export function sanitizeSvg(source: string, label: string, language?: Language): SVGSVGElement {
   checkSvgSize(source);
-  if (/<!DOCTYPE|<!ENTITY/i.test(source)) throw new Error("SVG document declarations are not supported.");
+  if (/<!DOCTYPE|<!ENTITY|<!ELEMENT|<!ATTLIST/i.test(source)) throw new Error("SVG document declarations are not supported.");
+  if (/<\?(?!xml(?:\s|$))/i.test(source)) throw new Error("SVG processing instructions are not supported.");
   const parsed = new DOMParser().parseFromString(source, "image/svg+xml");
   if (parsed.querySelector("parsererror") || parsed.documentElement.localName !== "svg" || parsed.documentElement.namespaceURI !== NS) {
     throw new Error("The renderer did not produce a valid SVG.");
@@ -63,7 +68,7 @@ export function sanitizeSvg(source: string, label: string, language?: Language):
     if (["fill", "stroke", "color", "stop-color"].includes(name)) {
       const reference = /^url\(\s*['"]?(#[^\s'"()]+)['"]?\s*\)$/.exec(value);
       if (reference) { const target = fragment(reference[1]!); return target ? `url(${target})` : undefined; }
-      if (/^(?:[a-z]+|#[\da-f]{3,8}|(?:rgb|hsl)a?\([\d\s.,%+/-]+\))$/i.test(value) && CSS.supports("color", value)) return value;
+      if (/^(?:[a-z]+|#[\da-f]{3,8}|(?:rgb|hsl)a?\([\d\s.,%+/-]+\))$/i.test(value) && (typeof CSS === "undefined" || typeof CSS.supports !== "function" || CSS.supports("color", value))) return value;
       if (value === "none") return value;
       return undefined;
     }
@@ -88,13 +93,17 @@ export function sanitizeSvg(source: string, label: string, language?: Language):
     return ENUMS[name]?.includes(value) ? value : undefined;
   }
   const assignedIds = new Set<string>();
-  function copy(element: Element): SVGElement | undefined {
+  let nodeCount = 0;
+  function copy(element: Element, depth: number): SVGElement | undefined {
+    if (depth > MAX_SVG_DEPTH) throw new Error("SVG nesting depth exceeds the supported limit.");
     if (element.namespaceURI !== NS || !ELEMENTS.has(element.localName)) return undefined;
+    if (++nodeCount > MAX_SVG_NODES) throw new Error("SVG element count exceeds the supported limit.");
     const output = document.createElementNS(NS, element.localName);
     for (const attribute of element.attributes) {
       // Normalize xlink:href; all other foreign namespaces are discarded.
       const name = attribute.localName;
       if (attribute.namespaceURI && !(attribute.namespaceURI === "http://www.w3.org/1999/xlink" && name === "href")) continue;
+      if (name === "href" && !HREF_ELEMENTS.has(element.localName)) continue;
       const value = safeValue(name, attribute.value);
       if (value !== undefined) {
         if (name === "id") { if (assignedIds.has(value)) continue; assignedIds.add(value); }
@@ -120,28 +129,29 @@ export function sanitizeSvg(source: string, label: string, language?: Language):
     }
     for (const child of element.childNodes) {
       if (child.nodeType === Node.TEXT_NODE && ["text", "tspan", "title", "desc"].includes(element.localName)) output.append(document.createTextNode(child.textContent ?? ""));
-      else if (child.nodeType === Node.ELEMENT_NODE) { const safe = copy(child as Element); if (safe) output.append(safe); }
+      else if (child.nodeType === Node.ELEMENT_NODE) { const safe = copy(child as Element, depth + 1); if (safe) output.append(safe); }
     }
     return output;
   }
-  const svg = copy(parsed.documentElement) as SVGSVGElement;
+  const svg = copy(parsed.documentElement, 0) as SVGSVGElement;
   if (!svg.getAttribute("viewBox")) {
     const width = parseFloat(svg.getAttribute("width") ?? "");
     const height = parseFloat(svg.getAttribute("height") ?? "");
     if (!(Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0)) throw new Error("SVG dimensions are missing or invalid.");
     svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
   }
+  const viewBoxWidth = svg.viewBox?.baseVal?.width || Number(svg.getAttribute("viewBox")!.split(/\s+/)[2]);
   // Keep only a natural width; CSS derives height from viewBox when fitting.
   // Some renderers specify their natural size in style rather than attributes.
-  const naturalWidth = (parsed.documentElement as unknown as SVGElement).style?.width || parsed.documentElement.getAttribute("width");
+  const naturalWidth = ((parsed.documentElement as unknown as SVGElement).style?.width || parsed.documentElement.getAttribute("width") || "").trim();
   if (naturalWidth && LENGTH.test(naturalWidth) && Number.isFinite(parseFloat(naturalWidth)) && parseFloat(naturalWidth) > 0) svg.setAttribute("width", naturalWidth);
-  else svg.setAttribute("width", svg.viewBox.baseVal.width.toString());
+  else svg.setAttribute("width", String(viewBoxWidth));
   if (language === "tikz") {
     // The pinned TeX engine's normal font is 10 viewBox units. Chat KaTeX uses
     // 1.21em, so scale the entire diagram to that same text-relative font size.
     // em units track surrounding text changes without JS observers or TeX work;
     // authored relative font sizes, geometry and the tight viewBox stay intact.
-    svg.setAttribute("width", `${svg.viewBox.baseVal.width * (1.21 / 10)}em`);
+    svg.setAttribute("width", `${viewBoxWidth * (1.21 / 10)}em`);
   }
   svg.removeAttribute("height");
   svg.setAttribute("role", "img"); svg.setAttribute("aria-label", label);
@@ -179,9 +189,15 @@ function checkReferenceBudget(svg: SVGSVGElement): void {
       add(element.localName.length * 2 + 5);
       for (const attribute of element.attributes) add(attribute.name.length + 4 + encoder.encode(attribute.value).byteLength);
       for (const child of node.childNodes) add(size(child));
-      if (element.localName === "use") {
+      if (HREF_ELEMENTS.has(element.localName)) {
         const href = element.getAttribute("href");
         const target = href?.startsWith("#") ? targets.get(href.slice(1)) : undefined;
+        if (target) add(size(target));
+      }
+      for (const attr of URL_REF_ATTRIBUTES) {
+        const raw = element.getAttribute(attr);
+        const match = raw ? /^url\(#([^)]+)\)$/.exec(raw) : null;
+        const target = match ? targets.get(match[1]!) : undefined;
         if (target) add(size(target));
       }
     }

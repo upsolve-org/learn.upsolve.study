@@ -1,10 +1,32 @@
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { CodingTestResult, CodingTests } from "./test-result.ts";
 
 const TIMEOUT_MS = 30_000;
 const OUTPUT_LIMIT = 64 * 1024;
+const MAX_ANSWER_BYTES = 1 * 1024 * 1024;
+const MAX_TEST_CODE_BYTES = 8 * 1024 * 1024;
+const MAX_QUESTION_ID_LENGTH = 128;
+const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+const SENSITIVE_ENV_KEY = /^(?:LH_|DATABASE_URL$|DIRECT_URL$|REDIS_URL$|POSTGRES_URL$|PGPASSWORD$|SMTP_PASS(?:WORD)?$|AWS_SECRET_ACCESS_KEY$|AWS_SESSION_TOKEN$)|(?:_SECRET|_TOKEN|_PASSWORD|_PASS|_API_KEY|_PRIVATE_KEY)$/i;
+
+function childEnv(): NodeJS.ProcessEnv {
+  const env: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined || SENSITIVE_ENV_KEY.test(key)) continue;
+    env[key] = value;
+  }
+  return env as NodeJS.ProcessEnv;
+}
+
+async function refuseSymlink(target: string): Promise<void> {
+  try {
+    if ((await lstat(target)).isSymbolicLink()) throw new Error("Refusing to use symbolic link in test workspace.");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
 
 function checkAbort(signal?: AbortSignal): void {
   if (signal?.aborted) throw new DOMException("Test run aborted", "AbortError");
@@ -41,18 +63,24 @@ function capture() {
   };
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+function errorMessage(error: unknown, redactPaths: readonly string[] = []): string {
+  let message = error instanceof Error ? error.message : String(error);
+  for (const target of redactPaths) {
+    if (target) message = message.split(target).join("<workspace>");
+  }
+  return message;
 }
 
 async function observeProcess(
   cwd: string,
+  dataDirectory: string,
   tests: CodingTests,
   signal?: AbortSignal,
 ): Promise<CodingTestResult> {
   checkAbort(signal);
   const stdout = capture();
   const stderr = capture();
+  const redact = [cwd, dataDirectory];
   const result = (status: CodingTestResult["status"], exitCode: number | null, message?: string): CodingTestResult => ({
     status, exitCode, stdout: stdout.text(), stderr: stderr.text(),
     stdoutTruncated: stdout.truncated(), stderrTruncated: stderr.truncated(),
@@ -63,7 +91,9 @@ async function observeProcess(
   try {
     child = spawn(tests.program, tests.args, {
       cwd,
+      env: childEnv(),
       shell: false,
+      windowsHide: true,
       // A separate POSIX process group lets us kill descendants even when the
       // driver exits first and its descendants still hold our output pipes.
       detached: process.platform !== "win32",
@@ -71,7 +101,7 @@ async function observeProcess(
     });
   } catch (error) {
     checkAbort(signal);
-    return result("error", null, `Could not launch test process: ${errorMessage(error)}`);
+    return result("error", null, `Could not launch test process: ${errorMessage(error, redact)}`);
   }
 
   return new Promise<CodingTestResult>((resolve, reject) => {
@@ -95,9 +125,25 @@ async function observeProcess(
         // Best effort on Windows: taskkill cannot recover a process tree after
         // its root has already exited. POSIX group cleanup is stronger.
         termination = new Promise<void>((done) => {
-          const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true, shell: false });
-          killer.on("error", () => { child.kill("SIGKILL"); });
-          killer.on("close", () => { child.kill("SIGKILL"); done(); });
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(fallbackTimer);
+            done();
+          };
+          const fallbackTimer = setTimeout(() => { child.kill("SIGKILL"); finish(); }, 5_000);
+          fallbackTimer.unref?.();
+          let killer;
+          try {
+            killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true, shell: false });
+          } catch {
+            child.kill("SIGKILL");
+            finish();
+            return;
+          }
+          killer.on("error", () => { child.kill("SIGKILL"); finish(); });
+          killer.on("close", () => { child.kill("SIGKILL"); finish(); });
         });
       }
       return termination;
@@ -113,7 +159,7 @@ async function observeProcess(
           await terminate();
           checkAbort(signal);
           if (timedOut) resolve(result("error", exitCode, "Test process exceeded the 30 second timeout"));
-          else if (launchError) resolve(result("error", null, `Could not launch test process: ${launchError.message}`));
+          else if (launchError) resolve(result("error", null, `Could not launch test process: ${errorMessage(launchError, redact)}`));
           else if (exitSignal !== null) resolve(result("error", exitCode, `Test process terminated by signal ${exitSignal}`));
           else if (exitCode === null) resolve(result("error", null, "Test process exited without an exit code"));
           else resolve(result(exitCode === 0 ? "passed" : "failed", exitCode));
@@ -135,6 +181,8 @@ async function observeProcess(
     signal?.addEventListener("abort", onAbort, { once: true });
     child.stdout.on("data", (chunk: Buffer) => { stdout.append(chunk); });
     child.stderr.on("data", (chunk: Buffer) => { stderr.append(chunk); });
+    child.stdout.on("error", () => {});
+    child.stderr.on("error", () => {});
     // A driver is allowed to stop reading stdin (and still return a valid exit
     // status). In particular, EPIPE must not become an unhandled stream error.
     child.stdin.on("error", () => {});
@@ -175,26 +223,40 @@ export async function runTests({ dataDirectory, questionId, answer, tests, signa
   signal?: AbortSignal;
 }): Promise<CodingTestResult> {
   checkAbort(signal);
-  if (!questionId || questionId === "." || questionId === ".." || /[/\\\0]/u.test(questionId) || path.isAbsolute(questionId)) {
+  if (
+    typeof questionId !== "string" || !questionId || questionId.length > MAX_QUESTION_ID_LENGTH ||
+    questionId === "." || questionId === ".." || /[/\\\x00-\x1f\x7f<>:"|?*]/u.test(questionId) ||
+    /[. ]$/.test(questionId) || WINDOWS_RESERVED_NAME.test(questionId) || path.isAbsolute(questionId)
+  ) {
     throw new Error("questionId must be a single safe path segment");
   }
-  const runsDirectory = path.resolve(dataDirectory, "test-runs");
+  if (typeof answer !== "string" || Buffer.byteLength(answer, "utf8") > MAX_ANSWER_BYTES) {
+    throw new Error("Coding answer exceeds the 1 MiB limit.");
+  }
+  if (typeof tests.code !== "string" || Buffer.byteLength(tests.code, "utf8") > MAX_TEST_CODE_BYTES) {
+    throw new Error("Test code exceeds the 8 MiB limit.");
+  }
+  const resolvedDataDirectory = path.resolve(dataDirectory);
+  const runsDirectory = path.resolve(resolvedDataDirectory, "test-runs");
   const questionDirectory = path.resolve(runsDirectory, questionId);
   if (path.dirname(questionDirectory) !== runsDirectory) {
     throw new Error("questionId must be a single safe path segment");
   }
   let workspace: string | undefined;
   try {
+    await refuseSymlink(resolvedDataDirectory);
+    await refuseSymlink(runsDirectory);
+    await refuseSymlink(questionDirectory);
     await mkdir(questionDirectory, { recursive: true });
     checkAbort(signal);
     workspace = await mkdtemp(path.join(questionDirectory, "attempt-"));
     checkAbort(signal);
     await writeFile(path.join(workspace, "answer.txt"), answer, "utf8");
     checkAbort(signal);
-    return await observeProcess(workspace, tests, signal);
+    return await observeProcess(workspace, resolvedDataDirectory, tests, signal);
   } finally {
     try {
-      if (workspace !== undefined) await rm(workspace, { recursive: true, force: true });
+      if (workspace !== undefined) await rm(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     } finally { checkAbort(signal); }
   }
 }

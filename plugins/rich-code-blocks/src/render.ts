@@ -32,20 +32,25 @@ async function smiles(source: string, signal: AbortSignal): Promise<string> {
   // One molecule, not a reaction, disconnected fragment list, or multiline prose.
   const molecule = source.trim();
   if (/[\s.>]/.test(molecule)) throw new Error("Use one SMILES molecule per block, without prose or reaction notation.");
-  return new Promise((resolve, reject) => SmilesDrawer.parse(molecule, tree => {
+  return new Promise((resolve, reject) => {
     try {
-      const drawer = new SmilesDrawer.SvgDrawer({ scale: 1 });
-      const svg = drawer.draw(tree, null, "light");
-      // Replace the library's .element/.sub stylesheet with static attributes;
-      // generated CSS rules never enter the page or leak into the host.
-      const options = drawer.opts as { fontSizeLarge: number; fontSizeSmall: number; fontFamily: string };
-      for (const node of svg.querySelectorAll(".element, .sub")) {
-        node.setAttribute("font-size", `${node.classList.contains("sub") ? options.fontSizeSmall : options.fontSizeLarge}pt`);
-        node.setAttribute("font-family", options.fontFamily);
-      }
-      resolve(new XMLSerializer().serializeToString(svg));
+      SmilesDrawer.parse(molecule, tree => {
+        if (signal.aborted) { reject(new DOMException("Rendering cancelled.", "AbortError")); return; }
+        try {
+          const drawer = new SmilesDrawer.SvgDrawer({ scale: 1 });
+          const svg = drawer.draw(tree, null, "light");
+          // Replace the library's .element/.sub stylesheet with static attributes;
+          // generated CSS rules never enter the page or leak into the host.
+          const options = drawer.opts as { fontSizeLarge: number; fontSizeSmall: number; fontFamily: string };
+          for (const node of svg.querySelectorAll(".element, .sub")) {
+            node.setAttribute("font-size", `${node.classList.contains("sub") ? options.fontSizeSmall : options.fontSizeLarge}pt`);
+            node.setAttribute("font-family", options.fontFamily);
+          }
+          resolve(new XMLSerializer().serializeToString(svg));
+        } catch (error) { reject(error); }
+      }, reject);
     } catch (error) { reject(error); }
-  }, reject));
+  });
 }
 
 async function abc(source: string, signal: AbortSignal): Promise<string> {
@@ -58,10 +63,15 @@ async function abc(source: string, signal: AbortSignal): Promise<string> {
   }
   if ((source.match(/^X:/gm) ?? []).length !== 1) throw new Error("Use one ABC tune per block.");
   const target = document.createElement("div");
-  const tunes = renderAbc(target, source, { staffwidth: 700, add_classes: false, selectTypes: false, dragging: false });
-  const svg = target.querySelector("svg");
-  if (tunes.length !== 1 || !svg || !svg.querySelector("path")) throw new Error("ABC did not produce a score.");
-  return new XMLSerializer().serializeToString(svg);
+  try {
+    const tunes = renderAbc(target, source, { staffwidth: 700, add_classes: false, selectTypes: false, dragging: false });
+    signal.throwIfAborted();
+    const svg = target.querySelector("svg");
+    if (tunes.length !== 1 || !svg || !svg.querySelector("path")) throw new Error("ABC did not produce a score.");
+    return new XMLSerializer().serializeToString(svg);
+  } finally {
+    target.replaceChildren();
+  }
 }
 
 export class RenderService {
@@ -76,11 +86,13 @@ export class RenderService {
     const controller = new AbortController();
     const abort = () => controller.abort();
     const root = document.createElement("div");
+    const rawLanguage = typeof block.language === "string" ? block.language : "";
+    const rawSource = typeof block.source === "string" ? block.source : "";
     root.className = "rich-code-blocks";
-    root.dataset.language = block.language;
+    root.dataset.language = rawLanguage;
     const raw = document.createElement("pre");
     const code = document.createElement("code");
-    code.textContent = block.source; raw.append(code); root.append(raw);
+    code.textContent = rawSource; raw.append(code); root.append(raw);
     const dispose = () => {
       controller.abort(); this.lifetimes.delete(dispose);
       block.signal.removeEventListener("abort", abort); root.remove();

@@ -6,18 +6,19 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 const plugin = fileURLToPath(new URL("../", import.meta.url));
+const dirLinkType = process.platform === "win32" ? "junction" : "dir";
 function fixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "drawing-pad-build-"));
   fs.mkdirSync(path.join(root, "scripts"));
   fs.copyFileSync(path.join(plugin, "scripts/build.mjs"), path.join(root, "scripts/build.mjs"));
-  fs.symlinkSync(path.join(plugin, "node_modules"), path.join(root, "node_modules"));
+  fs.symlinkSync(path.join(plugin, "node_modules"), path.join(root, "node_modules"), dirLinkType);
   return { root, run: () => spawnSync(process.execPath, [path.join(root, "scripts/build.mjs")], { encoding: "utf8" }),
     close: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
 it("build refuses linked output without deleting its target", () => {
   const f = fixture(); try {
     const target = path.join(f.root, "preserve"); fs.mkdirSync(target); fs.writeFileSync(path.join(target, "marker"), "keep");
-    fs.symlinkSync(target, path.join(f.root, "dist")); const result = f.run();
+    fs.symlinkSync(target, path.join(f.root, "dist"), dirLinkType); const result = f.run();
     assert.notEqual(result.status, 0); assert.match(result.stderr, /symlinked dist/); assert.equal(fs.readFileSync(path.join(target, "marker"), "utf8"), "keep");
   } finally { f.close(); }
 });

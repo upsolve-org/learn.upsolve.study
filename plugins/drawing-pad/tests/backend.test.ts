@@ -166,15 +166,15 @@ it("scale changes persist atomically, preserve independent colors, and refuse in
     assert.deepEqual(f.call("get-settings"), changed); assert.equal(f.events.length, 4);
   } finally { f.close(); }
 });
-it("exposes read-only pose identities, never solutions or learner input", () => {
+it("exposes read-only pose identities, never solutions or learner input", async () => {
   const f = fixture(); try {
     f.records.set("a", { kind: "practice", messages: [
       { role: "assistant", id: "m", content: [{ type: "toolCall", name: "problem", id: "p", arguments: { statement: "secret", modelSolution: "secret" } }] },
       { role: "toolResult", toolName: "problem", toolCallId: "p" },
     ] }); f.start();
-    assert.deepEqual(f.call("get-session-poses", { sessionId: "a" }), { sessionId: "a", poses: ['["m",0,"p","problem"]'] });
+    assert.deepEqual(await f.call("get-session-poses", { sessionId: "a" }), { sessionId: "a", poses: ['["m",0,"p","problem"]'] });
     assert.equal(fs.existsSync(f.directory), false); assert.equal(f.events.length, 0);
-    for (const input of [null, { sessionId: "../a" }, { sessionId: "a", extra: 1 }]) assert.throws(() => f.call("get-session-poses", input));
+    for (const input of [null, { sessionId: "../a" }, { sessionId: "a", extra: 1 }]) await assert.rejects(async () => await f.call("get-session-poses", input));
   } finally { f.close(); }
 });
 it("cleanup is idempotent and captured operations refuse after disable", () => {

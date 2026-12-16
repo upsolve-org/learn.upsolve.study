@@ -77,6 +77,7 @@ export function mountLibraryTree({ ctx, container, signal, button, onReview, onP
     const factory = (slot, mountSignal) => {
       if (mountSignal.aborted || !live()) return;
       const record = records.get(key);
+      if (!record) return;
       const root = el('div', 'fc-tree-row-content');
       root.dataset.fcOccurrence = key;
       root.append(icon(record.kind === 'archive' ? 'deck' : record.kind));
@@ -91,22 +92,22 @@ export function mountLibraryTree({ ctx, container, signal, button, onReview, onP
         draft = drafts.get(record.deck.id);
         input = el('input', 'fc-tree-rename'); input.type = 'text'; input.setAttribute('aria-label', 'Deck name');
         error = el('span', 'fc-tree-rename-error'); error.setAttribute('role', 'alert');
-        const commit = async () => {
+        const commit = async (restoreFocus = false) => {
           if (!live() || mountSignal.aborted || !draft.editing || draft.saving) return;
           const value = draft.value.trim();
-          if (!value || value === record.deck.name) { draft.editing = false; draft.error = ''; refresh(); return; }
+          if (!value || value === record.deck.name) { draft.editing = false; draft.error = ''; refresh(); if (restoreFocus) label.focus(); return; }
           draft.saving = true; refresh();
           try { await onRename(record.deck.id, value); draft.editing = false; draft.error = ''; }
           catch (cause) { draft.error = cause instanceof Error ? cause.message : String(cause); }
-          finally { draft.saving = false; if (!mountSignal.aborted && live()) refresh(); }
+          finally { draft.saving = false; if (!mountSignal.aborted && live()) { refresh(); if (restoreFocus && !draft.editing) label.focus(); } }
         };
         label.addEventListener('click', event => { event.stopPropagation(); draft.editing = true; draft.value = record.deck.name; draft.error = ''; refresh(); input.focus(); input.select?.(); }, { signal: mountSignal });
         input.addEventListener('input', () => { draft.value = input.value; }, { signal: mountSignal });
-        input.addEventListener('blur', () => { void commit(); }, { signal: mountSignal });
+        input.addEventListener('blur', () => { void commit(false); }, { signal: mountSignal });
         input.addEventListener('keydown', event => {
           if (event.isComposing || event.keyCode === 229) return;
-          if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (!draft.saving) { draft.editing = false; draft.error = ''; refresh(); } }
-          if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); void commit(); }
+          if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (!draft.saving) { draft.editing = false; draft.error = ''; refresh(); label.focus(); } }
+          if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); void commit(true); }
         }, { signal: mountSignal });
         labelSlot.append(error);
         button(root, 'Review', run(() => onReview({ deckIds: [record.deck.id] })), mountSignal, { size: 'xs', variant: 'outline' });

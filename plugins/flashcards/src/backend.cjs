@@ -22,8 +22,28 @@ const memberships = (s, id) => s.decks.filter(d => d.propositionIds.includes(id)
 const isLocal = p => p.origin === 'file' || p.origin === 'manual';
 const reviewConfiguration = s => fingerprint({ retention: s.retention, learningSteps: s.learningSteps, relearningSteps: s.relearningSteps, dayStart: s.dayStart, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone });
 const fail = (message) => { throw new Error(message); };
-function requiredText(value, label) { if (typeof value !== 'string' || !value.trim()) fail(`${label} must not be blank.`); return value; }
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_ID_LENGTH = 512;
+const MAX_NAME_LENGTH = 1000;
+const MAX_TEXT_BYTES = 256 * 1024;
+const MAX_SELECTION_ITEMS = 10000;
+const MAX_PREFLIGHTS_PER_OWNER = 16;
+const MAX_TICKETS_PER_OWNER = 256;
+const MAX_CHUNK_BUDGET = 1_000_000_000;
+function isPlainObject(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
+function requiredText(value, label, maxBytes = MAX_TEXT_BYTES) {
+  if (typeof value !== 'string' || !value.trim()) fail(`${label} must not be blank.`);
+  if (value.includes('\0')) fail(`${label} must not contain null bytes.`);
+  if (Buffer.byteLength(value, 'utf8') > maxBytes) fail(`${label} exceeds the maximum allowed size.`);
+  return value;
+}
+function requiredId(value, label) {
+  const id = requiredText(value, label, MAX_ID_LENGTH);
+  if (FORBIDDEN_KEYS.has(id)) fail(`Invalid ${label}.`);
+  return id;
+}
 function validateSettings(patch, old) {
+  if (!isPlainObject(patch)) fail('Invalid settings update.');
   const allowed = new Set(['retention', 'learningSteps', 'relearningSteps', 'dayStart', 'chunkBudget', 'modelOverride', 'thinkingOverride']);
   for (const key of Object.keys(patch)) if (!allowed.has(key)) fail(`Unsupported setting: ${key}`);
   const s = { ...old, ...patch };
@@ -33,21 +53,25 @@ function validateSettings(patch, old) {
     if (!Array.isArray(s[key]) || !s[key].length || s[key].some((v, i, a) => !Number.isSafeInteger(v) || v < 1 || v >= 1440 || (i > 0 && v <= a[i - 1]))) fail('Use nonempty, increasing whole-minute steps shorter than one day.');
   }
   if (!Number.isInteger(s.dayStart) || s.dayStart < 0 || s.dayStart > 23) fail('Study-day start must be a whole hour from 0 to 23.');
-  if (!Number.isSafeInteger(s.chunkBudget) || s.chunkBudget < 1) fail('Input budget must be a positive safe whole number.');
-  if (s.modelOverride !== null && (!s.modelOverride || typeof s.modelOverride.provider !== 'string' || typeof s.modelOverride.id !== 'string')) fail('Invalid model override.');
+  if (!Number.isSafeInteger(s.chunkBudget) || s.chunkBudget < 1 || s.chunkBudget > MAX_CHUNK_BUDGET) fail('Input budget must be a positive safe whole number.');
+  if (s.modelOverride !== null) {
+    if (!isPlainObject(s.modelOverride) || typeof s.modelOverride.provider !== 'string' || !s.modelOverride.provider.trim() || typeof s.modelOverride.id !== 'string' || !s.modelOverride.id.trim() || Object.keys(s.modelOverride).some(key => key !== 'provider' && key !== 'id')) fail('Invalid model override.');
+    s.modelOverride = { provider: s.modelOverride.provider, id: s.modelOverride.id };
+  }
   if (s.thinkingOverride !== undefined && !['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(s.thinkingOverride)) fail('Invalid thinking level.');
   return s;
 }
 function validateResult(result, context) {
   const input = context.input;
-  if (!result || !Array.isArray(result.propositions)) fail('Return a propositions array.');
+  if (!isPlainObject(result) || !Array.isArray(result.propositions)) fail('Return a propositions array.');
   const remaining = new Set(input.targets);
   for (const row of result.propositions) {
-    if (!remaining.delete(row.propositionId)) fail(`Unknown or repeated target: ${row.propositionId}`);
+    if (!isPlainObject(row) || typeof row.propositionId !== 'string' || FORBIDDEN_KEYS.has(row.propositionId) || !remaining.delete(row.propositionId)) fail(`Unknown or repeated target: ${row?.propositionId}`);
     if (!Array.isArray(row.cards)) fail('Each target needs a cards array.');
     const known = input.cards.find(c => c.propositionId === row.propositionId);
     const questions = new Set((known?.active ?? []).map(c => c.question.trim()));
     for (const card of row.cards) {
+      if (!isPlainObject(card)) fail('Each card must be an object.');
       requiredText(card.question, 'Question'); requiredText(card.answer, 'Answer');
       if (questions.has(card.question.trim())) fail(`Duplicate question for ${row.propositionId}; propose a distinct missing cue.`);
       questions.add(card.question.trim());
@@ -59,7 +83,10 @@ function pack(graph, ids, state) {
   const nodes = new Map(graph.propositions.map(n => [n.id, n]));
   const targets = [...new Set(ids)];
   if (!targets.length) fail('Select at least one proposition.');
-  for (const id of targets) if (!nodes.has(id)) fail(`Selected proposition is no longer in the graph: ${id}`);
+  if (targets.length > MAX_SELECTION_ITEMS) fail('Too many propositions selected.');
+  for (const id of targets) {
+    if (typeof id !== 'string' || FORBIDDEN_KEYS.has(id) || !nodes.has(id)) fail(`Selected proposition is no longer in the graph: ${id}`);
+  }
   function assemble(selected) {
     const selectedSet = new Set(selected);
     const chains = graph.chains.filter(c => selectedSet.has(c.conclusion) || c.premises.some(id => selectedSet.has(id)));
@@ -115,42 +142,64 @@ function activate(ctx) {
     readSource: (id) => libraryOf().readSource(id),
     removeSource: (id) => libraryOf().removeSource(id),
   };
-  const preflights = new Map(), tickets = new Map(), observers = new Map(), applicationErrors = new Map();
-  let disposed = false, sourceCleanupError = null;
+  const storeStates = new Map(), observers = new Map();
+  function ownerState(target = libraryOf()) {
+    let state = storeStates.get(target);
+    if (!state) {
+      state = { preflights: new Map(), tickets: new Map(), applicationErrors: new Map(), sourceCleanupError: null };
+      storeStates.set(target, state);
+    }
+    return state;
+  }
+  function savePreflight(id, plan) {
+    const preflights = ownerState().preflights;
+    const now = Date.now();
+    for (const [key, value] of preflights) if (now - value.createdAt > 600000) preflights.delete(key);
+    while (preflights.size >= MAX_PREFLIGHTS_PER_OWNER) preflights.delete(preflights.keys().next().value);
+    preflights.set(id, plan);
+  }
+  function saveTicket(id, ticket) {
+    const tickets = ownerState().tickets;
+    while (tickets.size >= MAX_TICKETS_PER_OWNER) tickets.delete(tickets.keys().next().value);
+    tickets.set(id, ticket);
+  }
+  let disposed = false;
   const alive = () => { if (disposed || ctx.signal.aborted) fail('Flashcards is disabled.'); };
   const notify = (topic = 'changed') => { if (!disposed && !ctx.signal.aborted) ctx.events.emit(topic); };
   function change(update, topic) { alive(); const result = store.change(update); notify(topic); return result; }
   // Commit metadata removal first; a durable queue makes file cleanup retryable
   // after unlink/save failures without resurrecting decks or source records.
   function finishSourceCleanup() {
-    const current = libraryOf();
+    const current = libraryOf(), runtime = ownerState(current);
     const pending = current.get().pendingSourceRemovals ?? [];
-    if (!pending.length) { cleaned.add(current); sourceCleanupError = null; return; }
+    if (!pending.length) { cleaned.add(current); runtime.sourceCleanupError = null; return; }
     try {
       for (const id of pending) current.removeSource(id);
       current.change(s => { delete s.pendingSourceRemovals; });
       cleaned.add(current);
       notify('changed');
-      sourceCleanupError = null;
+      runtime.sourceCleanupError = null;
     } catch (error) {
-      sourceCleanupError = `Content was deleted, but saved-file cleanup is pending: ${error.message}. Retry deletion or reload Flashcards to finish cleanup.`;
-      throw new Error(sourceCleanupError);
+      runtime.sourceCleanupError = `Content was deleted, but saved-file cleanup is pending: ${error.message}. Retry deletion or reload Flashcards to finish cleanup.`;
+      throw new Error(runtime.sourceCleanupError);
     }
   }
   try { finishSourceCleanup(); } catch { /* expose pending cleanup in the view; retry on deletion or next activation */ }
   async function graphNow() { const g = await ctx.learning.graph(); if (!Array.isArray(g.propositions) || !Array.isArray(g.chains)) fail('Could not read the knowledge graph.'); return g; }
-  const prop = (s, id) => Object.hasOwn(s.propositions, id) ? s.propositions[id] : fail('Proposition not found.');
-  const deck = (s, id) => s.decks.find(d => d.id === id) ?? fail('Deck not found.');
-  const fileSource = (s, id) => Object.hasOwn(s.fileSources ?? {}, id) ? s.fileSources[id] : fail('File source not found.');
+  const prop = (s, id) => typeof id === 'string' && !FORBIDDEN_KEYS.has(id) && Object.hasOwn(s.propositions, id) ? s.propositions[id] : fail('Proposition not found.');
+  const deck = (s, id) => typeof id === 'string' ? (s.decks.find(d => d.id === id) ?? fail('Deck not found.')) : fail('Deck not found.');
+  const fileSource = (s, id) => typeof id === 'string' && !FORBIDDEN_KEYS.has(id) && Object.hasOwn(s.fileSources ?? {}, id) ? s.fileSources[id] : fail('File source not found.');
   async function liveIds(s) { return new Set([...(await graphNow()).propositions.map(p => p.id), ...Object.values(s.propositions).filter(isLocal).map(p => p.id)]); }
   function counts(s, now) {
     const { start, end } = scheduler.dayBounds(now, s.settings.dayStart);
-    const result = Object.fromEntries(s.decks.map(d => [d.id, 0]));
-    for (const review of s.reviews) if (review.introduced && review.at >= start && review.at < end) for (const id of review.deckIds) if (id in result) result[id]++;
+    const result = Object.create(null);
+    for (const d of s.decks) result[d.id] = 0;
+    for (const review of s.reviews) if (review.introduced && review.at >= start && review.at < end) for (const id of review.deckIds) if (Object.hasOwn(result, id)) result[id]++;
     return result;
   }
   async function view() {
-    alive(); const s = store.get(), live = await liveIds(s), now = Date.now();
+    alive(); const s = store.get(), runtime = ownerState(), live = await liveIds(s), now = Date.now();
+    const { applicationErrors, sourceCleanupError } = runtime;
     const newCounts = counts(s, now);
     const propositions = Object.values(s.propositions).map(p => ({ ...p, memberships: memberships(s, p.id), archived: !live.has(p.id) }));
     const decks = s.decks.map(d => ({ ...d, newToday: newCounts[d.id], due: propositions.filter(p => !p.archived && d.propositionIds.includes(p.id) && p.cues.some(c => !c.deleted) && p.schedule.state !== 0 && scheduler.isDue(p.schedule, now, s.settings.dayStart)).length }));
@@ -172,6 +221,7 @@ function activate(ctx) {
   }
   function applyOutcome(batchId, chunkId, task) {
     if (disposed || ctx.signal.aborted) return;
+    const { applicationErrors } = ownerState();
     try {
       change(s => {
         const b = s.batches.find(b => b.id === batchId), c = b?.chunks.find(c => c.id === chunkId);
@@ -193,8 +243,10 @@ function activate(ctx) {
             }
           }
         } else for (const row of task.result.propositions) {
+          if (typeof row.propositionId !== 'string' || FORBIDDEN_KEYS.has(row.propositionId)) continue;
           const source = task.input.sources.find(x => x.propositionId === row.propositionId);
-          let p = s.propositions[row.propositionId];
+          if (!source) continue;
+          let p = Object.hasOwn(s.propositions, row.propositionId) ? s.propositions[row.propositionId] : undefined;
           const seen = new Set((p?.cues ?? []).map(c => c.question.trim()));
           const additions = row.cards.filter(card => { const q = card.question.trim(); if (seen.has(q)) return false; seen.add(q); return true; });
           if (!p && additions.length) {
@@ -223,10 +275,14 @@ function activate(ctx) {
       if (disposed || ctx.signal.aborted) return;
       callStore.run(bound, () => applyOutcome(batchId, chunkId, ctx.workers.get(taskId)));
       observers.get(taskId)?.(); observers.delete(taskId);
-    }).catch(error => { if (!disposed && !ctx.signal.aborted) { applicationErrors.set(chunkId, error.message); notify('batch-changed'); } });
+    }).catch(error => {
+      if (!disposed && !ctx.signal.aborted) {
+        callStore.run(bound, () => { ownerState(bound).applicationErrors.set(chunkId, error.message); notify('batch-changed'); });
+      }
+    });
   }
   function reconcile() {
-    alive(); const tasks = ctx.workers.list();
+    alive(); const tasks = ctx.workers.list(), { applicationErrors } = ownerState();
     for (const b of store.get().batches) for (const c of b.chunks) {
       if (['applied', 'failed', 'cancelled', 'interrupted'].includes(c.status)) continue;
       const t = tasks.find(t => t.requestId === c.requestId);
@@ -271,13 +327,13 @@ function activate(ctx) {
   register('get-state', view);
   register('get-catalog', () => ctx.inference.catalog());
   register('save-settings', async patch => { change(s => { s.settings = validateSettings(patch, s.settings); }); return await view(); });
-  register('create-deck', async ({ name }) => { change(s => s.decks.push({ id: randomUUID(), name: requiredText(name, 'Deck name').trim(), newLimit: 20, propositionIds: [] })); return await view(); });
+  register('create-deck', async ({ name }) => { change(s => s.decks.push({ id: randomUUID(), name: requiredText(name, 'Deck name', MAX_NAME_LENGTH).trim(), newLimit: 20, propositionIds: [] })); return await view(); });
   async function createManualCard(input, newTarget) {
-    const requestId = requiredText(input.requestId, 'Request ID');
+    const requestId = requiredId(input.requestId, 'Request ID');
     const question = requiredText(input.question, 'Question'), answer = requiredText(input.answer, 'Answer');
     const destination = newTarget
-      ? { deckId: requiredText(input.deckId, 'Deck ID'), name: requiredText(input.name, 'Name').trim() }
-      : { propositionId: requiredText(input.propositionId, 'Target ID') };
+      ? { deckId: requiredId(input.deckId, 'Deck ID'), name: requiredText(input.name, 'Name', MAX_NAME_LENGTH).trim() }
+      : { propositionId: requiredId(input.propositionId, 'Target ID') };
     const hash = fingerprint({ kind: newTarget ? 'create-card' : 'create-cue', ...destination, question, answer });
     const prior = store.get().creationReceipts?.find(r => r.requestId === requestId);
     if (prior) {
@@ -308,16 +364,16 @@ function activate(ctx) {
   register('save-deck', async patch => {
     change(s => {
       const d = deck(s, patch.id);
-      if (Object.hasOwn(patch, 'name')) d.name = requiredText(patch.name, 'Deck name').trim();
+      if (Object.hasOwn(patch, 'name')) d.name = requiredText(patch.name, 'Deck name', MAX_NAME_LENGTH).trim();
       if (Object.hasOwn(patch, 'newLimit')) { if (!Number.isSafeInteger(patch.newLimit) || patch.newLimit < 0) fail('Daily limit must be a nonnegative safe whole number.'); d.newLimit = patch.newLimit; }
       for (const source of Object.values(s.fileSources ?? {})) if (source.deckId === d.id) { source.deckName = d.name; source.newLimit = d.newLimit; }
     }); return await view();
   });
   async function deleteContent(input) {
-    const requestId = requiredText(input.requestId, 'Request ID');
+    const requestId = requiredId(input.requestId, 'Request ID');
     const ids = key => {
       const values = input[key] === undefined ? [] : input[key];
-      if (!Array.isArray(values) || values.some(id => typeof id !== 'string' || !id.trim())) fail(`Invalid ${key} deletion selection.`);
+      if (!Array.isArray(values) || values.length > MAX_SELECTION_ITEMS || values.some(id => typeof id !== 'string' || !id.trim() || id.length > MAX_ID_LENGTH || FORBIDDEN_KEYS.has(id))) fail(`Invalid ${key} deletion selection.`);
       return [...new Set(values)].sort();
     };
     const scope = { deckIds: ids('deckIds'), propositionIds: ids('propositionIds'), cueIds: ids('cueIds'), deleteEmptyDecks: input.deleteEmptyDecks, revision: input.revision };
@@ -368,7 +424,7 @@ function activate(ctx) {
   });
   register('set-memberships', async ({ propositionId, deckIds }) => {
     change(s => {
-      if (!Array.isArray(deckIds) || !deckIds.length || deckIds.some(id => typeof id !== 'string')) fail('Keep at least one deck membership.');
+      if (!Array.isArray(deckIds) || !deckIds.length || deckIds.length > MAX_SELECTION_ITEMS || deckIds.some(id => typeof id !== 'string' || !id.trim())) fail('Keep at least one deck membership.');
       const selected = new Set(deckIds); for (const id of selected) deck(s, id);
       const p = prop(s, propositionId);
       for (const d of s.decks) { d.propositionIds = d.propositionIds.filter(id => id !== p.id || selected.has(d.id)); if (selected.has(d.id) && !d.propositionIds.includes(p.id)) d.propositionIds.push(p.id); }
@@ -398,7 +454,7 @@ function activate(ctx) {
     }); return await view();
   });
   register('preflight', async ({ propositionIds }) => {
-    if (!Array.isArray(propositionIds) || propositionIds.some(id => typeof id !== 'string')) fail('Select proposition IDs.');
+    if (!Array.isArray(propositionIds) || propositionIds.length > MAX_SELECTION_ITEMS || propositionIds.some(id => typeof id !== 'string')) fail('Select proposition IDs.');
     if (activeBatch(store.get())) fail('A generation batch is already active.');
     const resolved = await resolveModel(store.get().settings);
     const state = store.get(), chunks = pack(await graphNow(), propositionIds, state);
@@ -409,15 +465,13 @@ function activate(ctx) {
       return { input, prompt: promptFor(input), maxTokens, tokens };
     });
     const id = randomUUID();
-    preflights.set(id, { kind: 'graph', revision: state.revision, settingsHash: fingerprint(state.settings), model: resolved.spec, plans, createdAt: Date.now() });
-    for (const [key, value] of preflights) if (Date.now() - value.createdAt > 600000) preflights.delete(key);
+    savePreflight(id, { kind: 'graph', revision: state.revision, settingsHash: fingerprint(state.settings), model: resolved.spec, plans, createdAt: Date.now() });
     return { id, chunkCount: plans.length, propositionCount: new Set(propositionIds).size, estimatedTokens: plans.reduce((n, p) => n + p.tokens, 0), modelLabel: resolved.entry.name };
   });
   function rememberFilePlan(file, resolved, state, source, ranges, retryOf) {
     const plans = fileGeneration.prepareFileChunks({ name: file.name, markdown: file.markdown, chunkBudget: state.settings.chunkBudget, entry: resolved.entry, ...(ranges ? { ranges } : {}) });
     const id = randomUUID(), sourceId = source?.id ?? randomUUID(), deckId = source?.deckId ?? randomUUID();
-    preflights.set(id, { kind: 'file', file, sourceId, deckId, retryOf, revision: state.revision, settingsHash: fingerprint(state.settings), model: resolved.spec, plans, createdAt: Date.now() });
-    for (const [key, value] of preflights) if (Date.now() - value.createdAt > 600000) preflights.delete(key);
+    savePreflight(id, { kind: 'file', file, sourceId, deckId, retryOf, revision: state.revision, settingsHash: fingerprint(state.settings), model: resolved.spec, plans, createdAt: Date.now() });
     return { id, kind: 'file', name: file.name, chunkCount: plans.length, estimatedTokens: plans.reduce((n, p) => n + p.tokens, 0), modelLabel: resolved.entry.name };
   }
   register('preflight-file', async input => {
@@ -452,9 +506,10 @@ function activate(ctx) {
     return rememberFilePlan(file, resolved, state, source, ranges, batch.id);
   });
   register('start-generation', async ({ preflightId, requestId }) => {
-    requiredText(requestId, 'Request ID');
+    requiredId(requestId, 'Request ID');
     const previous = store.get().batches.find(b => b.requestId === requestId);
     if (previous) { if (previous.preflightId !== preflightId) fail('This request ID was already used for different work.'); return await view(); }
+    const { preflights, applicationErrors } = ownerState();
     const plan = preflights.get(preflightId) ?? fail('The generation plan expired. Run preflight again.');
     const resolved = await resolveModel(store.get().settings);
     const accepted = store.get().batches.find(b => b.requestId === requestId);
@@ -487,13 +542,15 @@ function activate(ctx) {
       }, 'batch-changed');
     } catch (error) { if (newSource && !Object.hasOwn(store.get().fileSources ?? {}, plan.sourceId)) store.removeSource(plan.sourceId); throw error; }
     preflights.delete(preflightId);
+    const bound = libraryOf();
     // Dispatch is backend-owned; navigation cannot stop accepted work.
-    queueMicrotask(() => {
-      const chunks = store.get().batches.find(b => b.id === batchId).chunks;
+    queueMicrotask(() => callStore.run(bound, () => {
+      if (disposed || ctx.signal.aborted) return;
+      const chunks = store.get().batches.find(b => b.id === batchId)?.chunks ?? [];
       chunks.forEach((chunk, index) => {
         if (disposed || ctx.signal.aborted) return;
         try {
-          if (store.get().batches.find(b => b.id === batchId).cancelRequested) return;
+          if (store.get().batches.find(b => b.id === batchId)?.cancelRequested) return;
           const p = plan.plans[index];
           const task = ctx.workers.start(plan.kind === 'file' ? 'generate-file-facts-v1' : 'generate-cues-v1', { requestId: chunk.requestId, input: plan.kind === 'file' ? { ...p.input, sourceId: plan.sourceId } : p.input, prompt: p.prompt, model: plan.model, purpose: 'user', maxTurns: 4, options: { maxTokens: p.maxTokens, timeoutMs: 120000, maxRetries: 0 } });
           change(s => { const c = s.batches.find(b => b.id === batchId).chunks.find(c => c.id === chunk.id); c.taskId = task.id; c.status = 'queued'; }, 'batch-changed');
@@ -505,7 +562,7 @@ function activate(ctx) {
           else { try { change(s => { const b = s.batches.find(b => b.id === batchId), c = b.chunks.find(c => c.id === chunk.id); c.status = 'failed'; c.error = error.message; finishBatch(s, b); }, 'batch-changed'); } catch (failure) { applicationErrors.set(chunk.id, failure.message); } }
         }
       });
-    });
+    }));
     return await view();
   });
   register('cancel-generation', async ({ batchId }) => {
@@ -517,9 +574,9 @@ function activate(ctx) {
   register('resume-results', async () => { reconcile(); return await view(); });
 
   function scopeIds(s, scope) {
-    if (scope.deckIds !== undefined && (!Array.isArray(scope.deckIds) || scope.deckIds.some(id => !s.decks.some(d => d.id === id)))) fail('Selected deck no longer exists.');
-    if (scope.propositionIds !== undefined && !Array.isArray(scope.propositionIds)) fail('Invalid review selection.');
-    if (scope.cueIds !== undefined && (!Array.isArray(scope.cueIds) || scope.cueIds.some(id => typeof id !== 'string'))) fail('Invalid cue selection: use an array of cue IDs.');
+    if (scope.deckIds !== undefined && (!Array.isArray(scope.deckIds) || scope.deckIds.length > MAX_SELECTION_ITEMS || scope.deckIds.some(id => typeof id !== 'string' || !s.decks.some(d => d.id === id)))) fail('Selected deck no longer exists.');
+    if (scope.propositionIds !== undefined && (!Array.isArray(scope.propositionIds) || scope.propositionIds.length > MAX_SELECTION_ITEMS || scope.propositionIds.some(id => typeof id !== 'string'))) fail('Invalid review selection.');
+    if (scope.cueIds !== undefined && (!Array.isArray(scope.cueIds) || scope.cueIds.length > MAX_SELECTION_ITEMS || scope.cueIds.some(id => typeof id !== 'string'))) fail('Invalid cue selection: use an array of cue IDs.');
     const ds = scope.deckIds ? s.decks.filter(d => scope.deckIds.includes(d.id)) : s.decks;
     let ids = [...new Set(ds.flatMap(d => d.propositionIds))];
     if (scope.propositionIds) ids = ids.filter(id => scope.propositionIds.includes(id));
@@ -534,7 +591,7 @@ function activate(ctx) {
     return active.filter(c => scope.cueIds.includes(c.id));
   }
   async function validTicket(id, mustReveal = false, now = Date.now()) {
-    const t = tickets.get(id) ?? fail('This review expired. Load the next card.');
+    const t = ownerState().tickets.get(id) ?? fail('This review expired. Load the next card.');
     const s = store.get(), p = prop(s, t.propositionId);
     if (p.version !== t.version || reviewConfiguration(s.settings) !== t.settingsHash || scheduler.studyDay(now, s.settings.dayStart) !== t.day) fail('This review changed elsewhere. Load the next card.');
     if (!isLocal(p) && !(await graphNow()).propositions.some(n => n.id === p.id)) fail('The proposition is no longer in the graph.');
@@ -549,7 +606,7 @@ function activate(ctx) {
   register('next-review', async scope => {
     const s = store.get(), live = await liveIds(s), now = Date.now();
     const selection = scopeIds(s, scope), used = counts(s, now);
-    const candidates = selection.ids.map(id => s.propositions[id]).filter(p => p && live.has(p.id) && reviewCues(p, scope).length);
+    const candidates = selection.ids.map(id => Object.hasOwn(s.propositions, id) ? s.propositions[id] : undefined).filter(p => p && live.has(p.id) && reviewCues(p, scope).length);
     const ready = candidates.filter(p => p.schedule.state !== 0 && scheduler.isDue(p.schedule, now, s.settings.dayStart));
     ready.sort((a, b) => ((a.schedule.state === 1 || a.schedule.state === 3) ? 0 : 1) - ((b.schedule.state === 1 || b.schedule.state === 3) ? 0 : 1) || a.schedule.due - b.schedule.due);
     let p = ready[0], admittingDeckId = null;
@@ -561,13 +618,13 @@ function activate(ctx) {
       }
     }
     if (!p) {
-      const future = candidates.filter(p => [1, 3].includes(p.schedule.state) && p.schedule.due > now).map(p => p.schedule.due);
+      const future = candidates.filter(p => [1, 3].includes(p.schedule.state) && Number.isFinite(p.schedule.due) && p.schedule.due > now).map(p => p.schedule.due);
       return { ticket: null, ...(future.length ? { nextDue: Math.min(...future) } : {}), remaining: 0 };
     }
     // Count introductions in the same deterministic admission order without
     // consuming allowances, changing schedules, or making additional cue choices.
     let remaining = ready.length;
-    const simulated = { ...used }, introduced = new Set();
+    const simulated = Object.assign(Object.create(null), used), introduced = new Set();
     for (const d of selection.decks) for (const candidate of candidates) {
       if (simulated[d.id] >= d.newLimit) break;
       if (candidate.schedule.state !== 0 || introduced.has(candidate.id) || !d.propositionIds.includes(candidate.id)) continue;
@@ -577,7 +634,7 @@ function activate(ctx) {
     const active = reviewCues(p, scope);
     const chosen = ([1, 3].includes(p.schedule.state) && active.find(c => c.id === p.learningCueId)) || scheduler.chooseCue(active);
     const id = randomUUID();
-    tickets.set(id, { id, propositionId: p.id, cueId: chosen.id, version: p.version, settingsHash: reviewConfiguration(s.settings), day: scheduler.studyDay(now, s.settings.dayStart), scope: structuredClone(scope), admittingDeckId, revealed: false });
+    saveTicket(id, { id, propositionId: p.id, cueId: chosen.id, version: p.version, settingsHash: reviewConfiguration(s.settings), day: scheduler.studyDay(now, s.settings.dayStart), scope: structuredClone(scope), admittingDeckId, revealed: false });
     return { ticket: { id, propositionId: p.id, cueId: chosen.id, question: chosen.question, propositionName: p.name }, remaining };
   });
   register('reveal-review', async ({ ticketId }) => {
@@ -587,7 +644,7 @@ function activate(ctx) {
     return { answer: c.answer, intervals: Object.fromEntries([1, 2, 3, 4].map(r => [r, previews[r].state === 2 ? previews[r].scheduled_days * 86400000 : previews[r].due - now])) };
   });
   register('rate-review', async ({ ticketId, rating, requestId }) => {
-    requiredText(requestId, 'Request ID');
+    requiredId(requestId, 'Request ID');
     const previous = store.get().reviews.find(r => r.requestId === requestId);
     if (previous) { if (previous.ticketId !== ticketId || previous.rating !== rating) fail('This request ID was already used for different work.'); return { ok: true }; }
     if (![1, 2, 3, 4].includes(rating)) fail('Invalid rating.');
@@ -600,9 +657,9 @@ function activate(ctx) {
       p.firstReviewedAt ??= now; c.latestRating = rating; c.lastReviewedAt = now; p.version++;
       s.reviews.push({ id: randomUUID(), requestId, ticketId, propositionId: p.id, cueId: c.id, rating, at: now, before, after: p.schedule, introduced, deckIds: introduced ? memberships(s, p.id) : [], settings: structuredClone(s.settings) });
     });
-    tickets.delete(ticketId); return { ok: true };
+    ownerState().tickets.delete(ticketId); return { ok: true };
   });
-  const cleanup = () => { disposed = true; for (const stop of observers.values()) stop(); observers.clear(); preflights.clear(); tickets.clear(); stores.clear(); cleaned.clear(); };
+  const cleanup = () => { disposed = true; for (const stop of observers.values()) stop(); observers.clear(); storeStates.clear(); stores.clear(); cleaned.clear(); };
   ctx.cleanup(cleanup);
 }
 module.exports = { activate, pack, validateResult, estimate, instructions, resultSchema, validateSettings };

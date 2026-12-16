@@ -214,9 +214,9 @@ test("UTF-8 output caps drop only incomplete truncated suffixes and preserve com
   for (const character of ["λ", "€", "😀"]) {
     const width = Buffer.byteLength(character);
     for (let retained = 1; retained < width; retained++) {
-      const prefix = "a".repeat(65536 - retained);
-      const output = prefix + character + "tail";
-      const result = await runTests({ ...f, tests: nodeTests(`const output = ${JSON.stringify(output)}; process.stdout.write(output); process.stderr.write(output);`) });
+      const prefixLength = 65536 - retained;
+      const prefix = "a".repeat(prefixLength);
+      const result = await runTests({ ...f, tests: nodeTests(`const output = "a".repeat(${prefixLength}) + ${JSON.stringify(character + "tail")}; process.stdout.write(output); process.stderr.write(output);`) });
       assert.equal(result.status, "passed");
       for (const stream of [result.stdout, result.stderr]) {
         assert.equal(stream, prefix);
@@ -226,9 +226,10 @@ test("UTF-8 output caps drop only incomplete truncated suffixes and preserve com
       assert.equal(result.stdoutTruncated, true);
       assert.equal(result.stderrTruncated, true);
     }
-    const complete = "a".repeat(65536 - width) + character;
+    const completeLength = 65536 - width;
+    const complete = "a".repeat(completeLength) + character;
     for (const suffix of ["", "extra"]) {
-      const result = await runTests({ ...f, tests: nodeTests(`const output = ${JSON.stringify(complete + suffix)}; process.stdout.write(output); process.stderr.write(output);`) });
+      const result = await runTests({ ...f, tests: nodeTests(`const output = "a".repeat(${completeLength}) + ${JSON.stringify(character + suffix)}; process.stdout.write(output); process.stderr.write(output);`) });
       assert.equal(result.stdout, complete);
       assert.equal(result.stderr, complete);
       assert.equal(Buffer.byteLength(result.stdout), 65536);

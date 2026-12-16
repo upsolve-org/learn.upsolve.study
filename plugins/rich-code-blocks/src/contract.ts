@@ -60,10 +60,14 @@ export function parseChange(value: unknown): { family: Family; enabled: boolean 
 }
 
 export function checkSource(language: Language, source: string): void {
-  if (new TextEncoder().encode(source).byteLength > SOURCE_LIMITS[language]) throw new Error(`${language} source exceeds the ${SOURCE_LIMITS[language] / 1024} KiB limit.`);
+  if (typeof language !== "string" || !Object.hasOwn(SOURCE_LIMITS, language)) throw new Error("Unsupported code-block language.");
+  if (typeof source !== "string") throw new Error(`Invalid ${language} source.`);
+  const limit = SOURCE_LIMITS[language];
+  if (source.length > limit || new TextEncoder().encode(source).byteLength > limit) throw new Error(`${language} source exceeds the ${limit / 1024} KiB limit.`);
   if (!source.trim()) throw new Error(`Empty ${language} source.`);
 }
 
 export function checkSvgSize(svg: string): void {
-  if (new TextEncoder().encode(svg).byteLength > SVG_LIMIT) throw new Error("Rendered SVG exceeds the 2 MiB limit.");
+  if (typeof svg !== "string") throw new Error("The renderer did not produce a valid SVG.");
+  if (svg.length > SVG_LIMIT || new TextEncoder().encode(svg).byteLength > SVG_LIMIT) throw new Error("Rendered SVG exceeds the 2 MiB limit.");
 }

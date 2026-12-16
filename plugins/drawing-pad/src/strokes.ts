@@ -3,9 +3,38 @@
 export interface Point { x: number; y: number; pressure: number }
 export interface Stroke { tool: "pen" | "eraser"; points: Point[] }
 export type Tool = Stroke["tool"] | "hand";
+export const MAX_STROKES = 5_000;
+export const MAX_POINTS_PER_STROKE = 20_000;
+export const MAX_TOTAL_POINTS = 200_000;
+
+export function isFinitePoint(point: Point): boolean {
+  return !!point && Number.isFinite(point.x) && Number.isFinite(point.y) && Number.isFinite(point.pressure);
+}
+export function clampPressure(pressure: number): number {
+  return Number.isFinite(pressure) ? Math.max(0, Math.min(1, pressure)) : 0.5;
+}
+export function validateStrokeHistory(history: readonly Stroke[]): void {
+  if (history.length > MAX_STROKES) throw new Error(`Drawing exceeds the ${MAX_STROKES}-stroke limit.`);
+  let totalPoints = 0;
+  for (const stroke of history) {
+    if (!stroke || (stroke.tool !== "pen" && stroke.tool !== "eraser") || !Array.isArray(stroke.points)) {
+      throw new Error("Invalid drawing stroke.");
+    }
+    if (stroke.points.length > MAX_POINTS_PER_STROKE) {
+      throw new Error(`A stroke exceeds the ${MAX_POINTS_PER_STROKE}-point limit.`);
+    }
+    totalPoints += stroke.points.length;
+    if (totalPoints > MAX_TOTAL_POINTS) {
+      throw new Error(`Drawing exceeds the ${MAX_TOTAL_POINTS}-point limit.`);
+    }
+    for (const point of stroke.points) {
+      if (!isFinitePoint(point)) throw new Error("Drawing contains non-finite coordinates.");
+    }
+  }
+}
 
 export function strokeWidth(a: Point, b: Point): number {
-  return 1.5 + 3 * (a.pressure + b.pressure) / 2;
+  return 1.5 + 3 * (clampPressure(a.pressure) + clampPressure(b.pressure)) / 2;
 }
 function pointSegmentDistanceSquared(point: Point, a: Point, b: Point): number {
   const dx = b.x - a.x, dy = b.y - a.y;
@@ -39,8 +68,12 @@ function touchesStroke(stroke: Stroke, eraser: Stroke): boolean {
 export function visibleStrokes(history: readonly Stroke[]): Stroke[] {
   let visible: Stroke[] = [];
   for (const stroke of history) {
-    if (stroke.tool === "pen" && stroke.points.length) visible.push(stroke);
-    else if (stroke.tool === "eraser") visible = visible.filter(pen => !touchesStroke(pen, stroke));
+    if (!stroke || !Array.isArray(stroke.points) || !stroke.points.length) continue;
+    const validPoints = stroke.points.every(isFinitePoint) ? stroke.points : stroke.points.filter(isFinitePoint);
+    if (!validPoints.length) continue;
+    const clean = validPoints === stroke.points ? stroke : { ...stroke, points: validPoints };
+    if (clean.tool === "pen") visible.push(clean);
+    else if (clean.tool === "eraser") visible = visible.filter(pen => !touchesStroke(pen, clean));
   }
   return visible;
 }

@@ -4,7 +4,7 @@ import { frame } from "./abort.ts";
 import { PEN, ERASER, HAND, UNDO } from "./icons.ts";
 import { referenceFor, mountReference } from "./reference.ts";
 import { referenceBounds, viewOrigin } from "./geometry.ts";
-import { paintInk, paintSegment, type Point, type Stroke } from "./strokes.ts";
+import { clampPressure, MAX_POINTS_PER_STROKE, MAX_STROKES, MAX_TOTAL_POINTS, paintInk, paintSegment, type Point, type Stroke } from "./strokes.ts";
 import type { SessionSheet, Sheets } from "./state.ts";
 import { appPalette } from "./theme.ts";
 
@@ -39,10 +39,15 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
   let reference: HTMLElement | undefined;
   let referenceMount: ReturnType<typeof mountReference> | undefined;
   let failure: string | undefined;
+  const mountController = new AbortController();
+  const mountSignal = mountController.signal;
+  const onHostAbort = () => mountController.abort(signal.reason);
+  if (signal.aborted) onHostAbort();
+  else signal.addEventListener("abort", onHostAbort, { once: true });
   const toolButton = (label: string, onClick: () => void, icon?: string) => {
     const target = document.createElement("span"); toolbar.append(target);
     const handle = ctx.ui.mountButton(target, { label, title: label, onClick, variant: "outline", size: icon ? "icon-sm" : "sm",
-      ...(icon ? { icon, iconOnly: true } : {}) }, { signal });
+      ...(icon ? { icon, iconOnly: true } : {}) }, { signal: mountSignal });
     buttons.push(handle); return handle;
   };
   const pen = toolButton("Pen", () => sheets.setTool(state, "pen"), PEN);
@@ -95,21 +100,27 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
       paintInk(canvas, width, height, history, draft.color, origin);
     }
   };
-  const point = (event: PointerEvent): Point => {
-    const rect = canvas.getBoundingClientRect(), origin = viewOrigin(rect.width, rect.height, state.pan, state.draft!.height);
-    return { x: event.clientX - rect.left - origin.x, y: event.clientY - rect.top - origin.y,
-      pressure: event.pointerType === "pen" && event.pressure > 0 ? event.pressure : 0.5 };
+  const point = (event: PointerEvent): Point | undefined => {
+    const draft = state.draft;
+    if (!draft) return undefined;
+    const rect = canvas.getBoundingClientRect(), origin = viewOrigin(rect.width, rect.height, state.pan, draft.height);
+    const x = event.clientX - rect.left - origin.x, y = event.clientY - rect.top - origin.y;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return undefined;
+    return { x, y, pressure: event.pointerType === "pen" && event.pressure > 0 ? clampPressure(event.pressure) : 0.5 };
   };
+  const totalPoints = (): number => (state.draft?.strokes.reduce((sum, s) => sum + s.points.length, 0) ?? 0) + (active?.points.length ?? 0);
   const flush = () => {
     const stroke = active, id = activeDraftId;
     active = undefined; activeDraftId = undefined; panDrag = undefined;
     const draft = state.draft;
-    if (stroke && draft && draft.id === id) commitHistory([...draft.strokes, stroke]);
+    if (stroke && draft && draft.id === id && draft.strokes.length < MAX_STROKES) commitHistory([...draft.strokes, stroke]);
   };
   const start = (event: PointerEvent) => {
-    if (!state.draft || state.tool === "hand") return;
+    if (!state.draft || state.tool === "hand" || state.draft.strokes.length >= MAX_STROKES || totalPoints() >= MAX_TOTAL_POINTS) return;
+    const first = point(event);
+    if (!first) return;
     activeDraftId = state.draft.id;
-    active = { tool: (event.buttons & 32) !== 0 ? "eraser" : state.tool, points: [point(event)] };
+    active = { tool: (event.buttons & 32) !== 0 ? "eraser" : state.tool, points: [first] };
     render();
   };
   const down = (event: PointerEvent) => {
@@ -117,7 +128,8 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
     if (preparing || failure || !state.draft || pointerId !== undefined || event.pointerType === "touch" ||
       (event.pointerType !== "pen" && event.button !== 0 && !rightButton)) return;
     event.preventDefault(); viewport.focus({ preventScroll: true });
-    pointerId = event.pointerId; canvas.setPointerCapture(event.pointerId);
+    pointerId = event.pointerId;
+    try { canvas.setPointerCapture(event.pointerId); } catch { /* synthetic or ended pointer */ }
     if (rightButton || state.tool === "hand") {
       panDrag = { x: event.clientX, y: event.clientY, pan: state.pan, rightButton }; render();
     }
@@ -140,8 +152,11 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
       const nextTool = (sample.buttons & 32) !== 0 ? "eraser" : state.tool;
       if (active && active.tool !== nextTool) flush();
       if (!active) { start(sample); continue; }
+      if (active.points.length >= MAX_POINTS_PER_STROKE || totalPoints() >= MAX_TOTAL_POINTS) continue;
       const next = point(sample);
-      if (active.tool === "pen") paintSegment(canvas.getContext("2d")!, active.points.at(-1)!, next, state.draft.color);
+      if (!next) continue;
+      const context = canvas.getContext("2d");
+      if (active.tool === "pen" && context) paintSegment(context, active.points.at(-1)!, next, state.draft.color);
       active.points.push(next);
     }
     const draft = state.draft;
@@ -151,21 +166,27 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
     if (pointerId !== event.pointerId) return;
     if (panDrag && event.type === "pointerup" && event.pointerType !== "pen") sheets.setPan(state,
       { x: panDrag.pan.x + event.clientX - panDrag.x, y: panDrag.pan.y + event.clientY - panDrag.y });
-    if (active && event.type === "pointerup" && event.pointerType !== "pen") active.points.push(point(event));
+    if (active && state.draft && event.type === "pointerup" && event.pointerType !== "pen" &&
+      active.points.length < MAX_POINTS_PER_STROKE && totalPoints() < MAX_TOTAL_POINTS) {
+      const last = point(event);
+      if (last) active.points.push(last);
+    }
     flush(); pointerId = undefined;
-    if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+    try { if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId); } catch { /* already released */ }
     render();
   };
-  canvas.addEventListener("pointerdown", down, { signal });
-  canvas.addEventListener("pointermove", move, { signal });
-  for (const name of ["pointerup", "pointercancel", "lostpointercapture"] as const) canvas.addEventListener(name, finish, { signal });
-  canvas.addEventListener("contextmenu", event => event.preventDefault(), { signal });
-  viewport.addEventListener("wheel", event => event.preventDefault(), { signal, passive: false });
+  canvas.addEventListener("pointerdown", down, { signal: mountSignal });
+  canvas.addEventListener("pointermove", move, { signal: mountSignal });
+  for (const name of ["pointerup", "pointercancel", "lostpointercapture"] as const) canvas.addEventListener(name, finish, { signal: mountSignal });
+  canvas.addEventListener("contextmenu", event => event.preventDefault(), { signal: mountSignal });
+  viewport.addEventListener("wheel", event => event.preventDefault(), { signal: mountSignal, passive: false });
   const unsubscribe = sheets.onChange(render);
   const resize = new ResizeObserver(render); resize.observe(viewport);
   const dispose = () => {
     if (disposed) return;
     disposed = true; flush(); pointerId = undefined;
+    mountController.abort();
+    signal.removeEventListener("abort", onHostAbort);
     unsubscribe(); resize.disconnect(); referenceMount?.dispose();
     for (const button of buttons) button.dispose();
     signal.removeEventListener("abort", dispose); root.remove();
@@ -174,8 +195,8 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
   render();
   if (preparing) void (async () => {
     try {
-      await frame(signal);
-      signal.throwIfAborted();
+      await frame(mountSignal);
+      mountSignal.throwIfAborted();
       const width = viewport.clientWidth, height = viewport.clientHeight;
       const content = referenceFor(input);
       let slots: HTMLElement[] = [];
@@ -185,18 +206,18 @@ export function mountSheet(container: HTMLElement, ctx: PluginFrontendContext, s
         // independent of the viewport. Freeze that wrapping once for this sheet.
         reference.setAttribute("aria-hidden", "true");
         root.append(reference);
-        referenceMount = mountReference(reference, ctx, content, signal); slots = referenceMount.slots;
+        referenceMount = mountReference(reference, ctx, content, mountSignal); slots = referenceMount.slots;
       }
       let palette: string, sheet: Awaited<ReturnType<typeof captureBackground>>;
       do {
         palette = appPalette().key;
-        sheet = await captureBackground(reference, slots, width, height, getComputedStyle(root).backgroundColor, signal);
+        sheet = await captureBackground(reference, slots, width, height, getComputedStyle(root).backgroundColor, mountSignal);
       } while (palette !== appPalette().key);
-      if (disposed || signal.aborted) return;
+      if (disposed || mountSignal.aborted) return;
       preparing = false;
       sheets.create(state, { ...sheet, reference: content, palette });
     } catch (error) {
-      if (!disposed && !signal.aborted) {
+      if (!disposed && !mountSignal.aborted) {
         preparing = false; failure = `Could not prepare the drawing background. ${error instanceof Error ? error.message : ""} Close and reopen Draw to try again.`;
         render();
       }

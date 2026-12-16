@@ -103,18 +103,24 @@ export async function referenceFontCSS(root: HTMLElement, signal: AbortSignal): 
     visitRules(rules, sheet.href ?? document.baseURI);
   };
   for (const sheet of [...document.styleSheets, ...document.adoptedStyleSheets]) visitSheet(sheet);
+  const MAX_FONT_BYTES = 10 * 1024 * 1024;
+  const SAFE_DATA_URL = /^data:[a-z0-9.+-]+\/[a-z0-9.+-]+(?:;[a-z0-9.+-]+=[^;,\s"'()\\]+)*;base64,[A-Za-z0-9+/=]+$/i;
   const resources = new Map<string, Promise<string>>();
   const resource = (url: string): Promise<string> => {
-    let pending = resources.get(url);
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error("Unsupported reference font URL protocol.");
+    let pending = resources.get(parsed.href);
     if (!pending) {
       pending = (async () => {
-        const response = await fetch(url, { signal });
+        const response = await fetch(parsed.href, { signal });
         if (!response.ok || response.headers.get("content-type")?.toLowerCase().includes("text/html")) throw new Error(`Could not load a reference font (${response.status}).`);
         const blob = await response.blob();
-        if (!blob.size) throw new Error("A reference font was empty.");
-        return readDataUrl(blob, signal);
+        if (!blob.size || blob.size > MAX_FONT_BYTES) throw new Error("A reference font had an invalid size.");
+        const encoded = await readDataUrl(blob, signal);
+        if (!SAFE_DATA_URL.test(encoded)) throw new Error("Could not encode a reference font.");
+        return encoded;
       })();
-      resources.set(url, pending);
+      resources.set(parsed.href, pending);
     }
     return pending;
   };
@@ -122,7 +128,7 @@ export async function referenceFontCSS(root: HTMLElement, signal: AbortSignal): 
     let source = "", offset = 0;
     for (const token of cssUrls(face.source)) {
       source += face.source.slice(offset, token.start);
-      source += token.url.startsWith("data:") ? face.source.slice(token.start, token.end) : `url("${await resource(new URL(token.url, face.base).href)}")`;
+      source += /^data:/i.test(token.url) ? face.source.slice(token.start, token.end) : `url("${await resource(new URL(token.url, face.base).href)}")`;
       offset = token.end;
     }
     source += face.source.slice(offset);

@@ -46,10 +46,32 @@ async function waitForReference(root: HTMLElement, slots: readonly HTMLElement[]
     schedule();
   });
 }
+export const MAX_CAPTURE_DIMENSION = 4096;
+export const MAX_CAPTURE_PIXELS = 4096 * 4096;
+export const MAX_REFERENCE_DIMENSION = 16384;
+export const MAX_EXPORT_BASE64_BYTES = 10 * 1024 * 1024;
+const MAX_CAPTURE_ATTEMPTS = 5;
+
+export function boundedCaptureSize(width: number, height: number, pixelRatio: number): { width: number; height: number } {
+  if (![width, height, pixelRatio].every(Number.isFinite) || width <= 0 || height <= 0 || pixelRatio <= 0) {
+    throw new Error("The drawing sheet is not visible.");
+  }
+  if (width > MAX_REFERENCE_DIMENSION || height > MAX_REFERENCE_DIMENSION) {
+    throw new Error("The question reference is too large to capture.");
+  }
+  let scale = Math.min(pixelRatio, MAX_CAPTURE_DIMENSION / width, MAX_CAPTURE_DIMENSION / height);
+  const area = width * scale * height * scale;
+  if (area > MAX_CAPTURE_PIXELS) scale *= Math.sqrt(MAX_CAPTURE_PIXELS / area);
+  return {
+    width: Math.max(1, Math.min(MAX_CAPTURE_DIMENSION, Math.round(width * scale))),
+    height: Math.max(1, Math.min(MAX_CAPTURE_DIMENSION, Math.round(height * scale))),
+  };
+}
+
 export async function captureBackground(root: HTMLElement | undefined, slots: readonly HTMLElement[], width: number, height: number,
   background: string, signal: AbortSignal, frozenSize?: { width: number; height: number; pixelRatio: number }): Promise<Omit<Draft, "id" | "revision" | "strokes" | "hasInk" | "color">> {
   signal.throwIfAborted();
-  if (width <= 0 || height <= 0) throw new Error("The drawing sheet is not visible.");
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) throw new Error("The drawing sheet is not visible.");
   const pixelRatio = frozenSize?.pixelRatio ?? Math.min(window.devicePixelRatio || 1, 2);
   if (!root) return { background: "", backgroundColor: background, width: 0, height: 0, pixelRatio };
   const canvas = document.createElement("canvas");
@@ -64,27 +86,32 @@ export async function captureBackground(root: HTMLElement | undefined, slots: re
     observer.observe(root, { subtree: true, childList: true, attributes: true, characterData: true });
     let svg: string;
     try {
+      let attempts = 0;
       do {
+        if (++attempts > MAX_CAPTURE_ATTEMPTS) throw new Error("The question reference did not stabilize for capture.");
         changed = false;
         await waitForReference(root, slots, signal);
         const fontEmbedCSS = await referenceFontCSS(root, signal);
-        const width = frozenSize?.width ?? root.clientWidth, height = frozenSize?.height ?? root.scrollHeight;
-        svg = await abortable(toSvg(root, { fontEmbedCSS, width, height,
-          style: { position: "static", left: "0", top: "0", width: `${width}px`, height: `${height}px`, maxHeight: "none", overflow: "visible" } }), signal);
+        const targetWidth = frozenSize?.width ?? root.clientWidth, targetHeight = frozenSize?.height ?? root.scrollHeight;
+        boundedCaptureSize(targetWidth, targetHeight, pixelRatio);
+        svg = await abortable(toSvg(root, { fontEmbedCSS, width: targetWidth, height: targetHeight,
+          style: { position: "static", left: "0", top: "0", width: `${targetWidth}px`, height: `${targetHeight}px`, maxHeight: "none", overflow: "visible" } }), signal);
       } while (changed);
     } finally { observer.disconnect(); }
+    if (!svg!.startsWith("data:image/svg+xml")) throw new Error("Could not capture the complete question reference.");
     const image = new Image(); image.src = svg!;
     await abortable(image.decode(), signal);
     // Freeze the reference at its rendered CSS-pixel size. Never fit it to a viewport.
     width = frozenSize?.width ?? root.clientWidth; height = frozenSize?.height ?? root.scrollHeight;
-    canvas.width = Math.max(1, Math.round(width * pixelRatio));
-    canvas.height = Math.max(1, Math.round(height * pixelRatio));
+    const capped = boundedCaptureSize(width, height, pixelRatio);
+    canvas.width = capped.width;
+    canvas.height = capped.height;
     context.fillStyle = background; context.fillRect(0, 0, canvas.width, canvas.height);
     context.drawImage(image, 0, 0, canvas.width, canvas.height);
   }
   signal.throwIfAborted();
   const raster = canvas.toDataURL("image/png");
-  if (!raster.startsWith("data:image/png;base64,")) throw new Error("Could not capture the complete question reference.");
+  if (!raster.startsWith("data:image/png;base64,") || raster.length > MAX_EXPORT_BASE64_BYTES) throw new Error("Could not capture the complete question reference.");
   return { background: raster, backgroundColor: background, width, height, pixelRatio };
 }
 /** Freeze both layers from one immutable attempt snapshot. No toolbar/chrome. */
@@ -102,6 +129,7 @@ export async function exportSheet(captured: Capture, signal: AbortSignal): Promi
   if (!context) throw new Error("Could not export your drawing. Your drawing has been kept.");
   context.fillStyle = draft.backgroundColor; context.fillRect(0, 0, combined.width, combined.height);
   if (draft.background) {
+    if (!draft.background.startsWith("data:image/png;base64,")) throw new Error("Could not export your drawing. Your drawing has been kept.");
     const image = new Image(); image.src = draft.background;
     await abortable(image.decode(), signal);
     const reference = referenceBounds(draft.width, draft.height);
@@ -112,7 +140,8 @@ export async function exportSheet(captured: Capture, signal: AbortSignal): Promi
   }
   context.drawImage(ink, 0, 0);
   signal.throwIfAborted();
-  const data = combined.toDataURL("image/png").split(",")[1];
-  if (!data) throw new Error("Could not encode your drawing. Your drawing has been kept.");
+  const encoded = combined.toDataURL("image/png");
+  const data = encoded.startsWith("data:image/png;base64,") ? encoded.slice("data:image/png;base64,".length) : "";
+  if (!data || data.length > MAX_EXPORT_BASE64_BYTES || !/^[A-Za-z0-9+/=]+$/.test(data)) throw new Error("Could not encode your drawing. Your drawing has been kept.");
   return { type: "image", mimeType: "image/png", data };
 }
