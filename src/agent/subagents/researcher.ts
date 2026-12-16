@@ -66,6 +66,11 @@ Numbered findings with inline source citations:
 ## Gaps
 What couldn't be answered. Suggested next steps.`;
 
+export const DEFAULT_RESEARCH_MAX_TURNS = 12;
+export const MAX_RESEARCH_TURNS = 24;
+export const MAX_RESEARCH_PROMPT_CHARS = 64_000;
+export const MAX_RESEARCH_BRIEF_CHARS = 64_000;
+
 export interface ResearcherRunOptions {
 	engine?: PiEngine;
 	/** The search seam (search port wave, 2026-09-20): resolves the LIVE
@@ -78,11 +83,18 @@ export interface ResearcherRunOptions {
 	 *  to this per-job temp dir — PDFs from the web, read page-level. The
 	 *  runner owns its lifecycle (mkdtemp before, rm after). */
 	pdfDir?: string;
+	/** Max agent turns (default 12, clamped to [1, 24]). */
+	maxTurns?: number;
 	abortSignal?: AbortSignal;
 	onUsage?: (usage: Usage) => void;
 	onToolStart?: (toolName: string, args: unknown) => void;
 	/** Debug: raw provider-event recording key (LH_PROVIDER_EVENTS=1). */
 	chatId?: string;
+}
+
+function clampTurns(value: number | undefined): number {
+	if (typeof value !== "number" || !Number.isFinite(value)) return DEFAULT_RESEARCH_MAX_TURNS;
+	return Math.max(1, Math.min(MAX_RESEARCH_TURNS, Math.floor(value)));
 }
 
 /**
@@ -91,19 +103,45 @@ export interface ResearcherRunOptions {
  * the loop scripted.
  */
 export async function runResearcherAgent(prompt: string, opts: ResearcherRunOptions = {}): Promise<string> {
-	const tools = Object.values(createWebTools(opts.search ?? (() => null)));
-	if (opts.pdfDir) tools.push(...Object.values(createPdfReadTools(opts.pdfDir)));
+	if (opts.abortSignal?.aborted) {
+		const err = new Error("aborted");
+		err.name = "AbortError";
+		throw err;
+	}
+	if (typeof prompt !== "string" || !prompt.trim()) {
+		throw new Error("Research prompt must not be empty");
+	}
+	const boundedPrompt =
+		prompt.length > MAX_RESEARCH_PROMPT_CHARS ? prompt.slice(0, MAX_RESEARCH_PROMPT_CHARS) : prompt;
+
+	const safeSearch = (): SearchProvider | null => {
+		if (!opts.search) return null;
+		try {
+			return opts.search() ?? null;
+		} catch (error) {
+			console.warn("[researcher] search provider lookup failed:", error);
+			return null;
+		}
+	};
+
+	const tools = Object.values(createWebTools(safeSearch));
+	const pdfDir = typeof opts.pdfDir === "string" ? opts.pdfDir.trim() : "";
+	if (pdfDir) tools.push(...Object.values(createPdfReadTools(pdfDir)));
+
 	const { text } = await runSubagent(tools, {
 		role: "researcher",
-		prompt,
+		prompt: boundedPrompt,
 		engine: opts.engine,
 		systemPrompt: INSTRUCTIONS,
-		maxTurns: 12,
+		maxTurns: clampTurns(opts.maxTurns),
 		abortSignal: opts.abortSignal,
 		onUsage: opts.onUsage,
 		onToolStart: opts.onToolStart,
 		chatId: opts.chatId,
 	});
+	if (text.length > MAX_RESEARCH_BRIEF_CHARS) {
+		return `${text.slice(0, MAX_RESEARCH_BRIEF_CHARS)}\n\n[Brief truncated at ${MAX_RESEARCH_BRIEF_CHARS} characters]`;
+	}
 	return text;
 }
 
