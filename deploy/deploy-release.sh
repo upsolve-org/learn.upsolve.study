@@ -21,11 +21,18 @@ if [[ ! -f "${TARBALL}" ]]; then
   exit 1
 fi
 
-echo "[deploy] Extracting ${TARBALL} into ${NEXT_DIR}..."
+TARBALL_SIZE="$(du -h "${TARBALL}" | awk '{print $1}')"
+echo "[deploy] Extracting ${TARBALL} (${TARBALL_SIZE}) into ${NEXT_DIR}..."
 rm -rf "${NEXT_DIR}"
 mkdir -p "${NEXT_DIR}"
 tar xzf "${TARBALL}" -C "${NEXT_DIR}"
 rm -f "${TARBALL}"
+
+if [[ ! -f "${NEXT_DIR}/.next/BUILD_ID" ]]; then
+  echo "[deploy] Extracted release is missing .next/BUILD_ID — aborting before swap." >&2
+  rm -rf "${NEXT_DIR}"
+  exit 1
+fi
 
 if [[ ! -f "${LIVE_DIR}/.env.local" ]]; then
   echo "[deploy] Missing ${LIVE_DIR}/.env.local" >&2
