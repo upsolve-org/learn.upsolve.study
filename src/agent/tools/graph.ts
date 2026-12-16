@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { serverExecute } from "../tool-execute.ts";
 import { deriveGraph, graphSessionIndex, graphSessionPropositions } from "../../core/graph.ts";
+import type { GraphNode } from "../../core/contracts.ts";
 import { expectSync, type ChatStore, type GraphStore } from "../../core/ports.ts";
 import { createPropositionCandidateSearch, propositionCandidateBatch, type CandidateBatch, type CandidateProposition, type CandidateRequest } from "../../core/proposition-candidates.ts";
 
@@ -31,9 +32,18 @@ export interface GraphToolContext {
 	graphStore: GraphStore;
 }
 
-/** The tool factory is synchronous, so it reads the in-process graph store
- *  through the pure core derivation rather than awaiting getGraph(). */
-const graphNodes = (graphStore: GraphStore) => deriveGraph(
+/** Load the derived graph nodes from either a sync (fs) or async (PostgreSQL)
+ *  GraphStore without assuming synchronous storage adapters. */
+async function loadGraphNodes(graphStore: GraphStore): Promise<GraphNode[]> {
+	const [nodes, chains] = await Promise.all([graphStore.readNodes(), graphStore.readChains()]);
+	return deriveGraph(nodes, chains).nodes;
+}
+
+/** Synchronous fallback used only by the legacy sync `prepareAuditorReview`
+ *  when called with propositions and no preloaded nodes. Async callers (e.g.
+ *  the extraction pipeline under PostgreSQL) must use `prepareAuditorReviewAsync`
+ *  or pass already-loaded nodes. */
+const graphNodesSync = (graphStore: GraphStore): GraphNode[] => deriveGraph(
 	expectSync(graphStore.readNodes(), "graph readNodes"),
 	expectSync(graphStore.readChains(), "graph readChains"),
 ).nodes;
@@ -118,14 +128,16 @@ interface CandidateLookup {
 	cursor?: string;
 }
 
-/** Prepare the first page in code, and keep all continuations bound to this
- * audit's immutable queries. A new search cannot accidentally inherit an old
- * offset. Tokens are opaque, per-audit and stable when a request is repeated;
- * none of this suppresses previously returned records. */
-export function prepareAuditorReview(ctx: GraphToolContext, propositions: readonly CandidateProposition[] = []): {
+export interface AuditorReview {
 	initialCandidates: AuditorCandidateBatch;
 	tools: Record<string, AgentTool<any>>;
-} {
+}
+
+function buildAuditorReview(
+	ctx: GraphToolContext,
+	propositions: readonly CandidateProposition[],
+	initialNodes?: readonly GraphNode[],
+): AuditorReview {
 	const deps = { chatStore: ctx.chatStore, graphStore: ctx.graphStore };
 	const findInput = Type.Object({
 		propositions: Type.Array(Type.Object({
@@ -136,19 +148,25 @@ export function prepareAuditorReview(ctx: GraphToolContext, propositions: readon
 			cursor: Type.Optional(Type.String({ minLength: 1, description: "Continue a previous query with its nextCursor. Do not supply hints with a cursor; its query is already fixed. Omit cursor to start a new search at its first page." })),
 		}, { additionalProperties: false }), { minItems: 1, description: "Look up only findings needing a specific additional search. Include each id once." }),
 	}, { additionalProperties: false });
-	let search: ReturnType<typeof createPropositionCandidateSearch> | undefined;
+	let search: ReturnType<typeof createPropositionCandidateSearch> | undefined =
+		initialNodes ? createPropositionCandidateSearch(initialNodes) : undefined;
+	let searchPromise: Promise<ReturnType<typeof createPropositionCandidateSearch>> | undefined;
 	const continuations = new Map<string, CandidateRequest>();
 	const tokens = new Map<string, string>();
-	function lookup(requests: readonly CandidateLookup[]): AuditorCandidateBatch {
-		const queries = requests.map((request): CandidateRequest => {
+	function resolveQueries(requests: readonly CandidateLookup[]): CandidateRequest[] {
+		return requests.map((request): CandidateRequest => {
 			if (request.cursor === undefined) return { id: request.id, hints: request.hints ? [...request.hints] : undefined };
 			if (request.hints !== undefined) throw new Error("A continuation already fixes its query. Omit hints, or omit cursor to start a new search.");
 			const query = continuations.get(request.cursor);
 			if (!query || query.id !== request.id) throw new Error("Unknown cursor for this finding and audit. Start a fresh lookup without cursor.");
 			return query;
 		});
-		search ??= createPropositionCandidateSearch(graphNodes(deps.graphStore));
-		const batch = propositionCandidateBatch(search, propositions, queries);
+	}
+	function runLookup(
+		activeSearch: ReturnType<typeof createPropositionCandidateSearch>,
+		queries: readonly CandidateRequest[],
+	): AuditorCandidateBatch {
+		const batch = propositionCandidateBatch(activeSearch, propositions, queries);
 		return {
 			matches: batch.matches.map((match, index) => {
 				let nextCursor: string | null = null;
@@ -164,7 +182,32 @@ export function prepareAuditorReview(ctx: GraphToolContext, propositions: readon
 			candidates: batch.candidates,
 		};
 	}
-	const initialCandidates = lookup([...new Set(propositions.map((proposition) => proposition.id))].map((id) => ({ id })));
+	async function lookupAsync(requests: readonly CandidateLookup[]): Promise<AuditorCandidateBatch> {
+		const queries = resolveQueries(requests);
+		let activeSearch = search;
+		if (!activeSearch) {
+			searchPromise ??= loadGraphNodes(deps.graphStore).then(
+				(nodes) => {
+					search ??= createPropositionCandidateSearch(nodes);
+					return search;
+				},
+				(err) => {
+					searchPromise = undefined;
+					throw err;
+				},
+			);
+			activeSearch = await searchPromise;
+		}
+		return runLookup(activeSearch, queries);
+	}
+	const initialRequests = [...new Set(propositions.map((proposition) => proposition.id))].map((id) => ({ id }));
+	let initialCandidates: AuditorCandidateBatch;
+	if (initialRequests.length === 0) {
+		initialCandidates = { matches: [], candidates: [] };
+	} else {
+		search ??= createPropositionCandidateSearch(graphNodesSync(deps.graphStore));
+		initialCandidates = runLookup(search, resolveQueries(initialRequests));
+	}
 	const tools: Record<string, AgentTool<any>> = {
 		find_candidates: {
 			name: "find_candidates",
@@ -177,7 +220,7 @@ export function prepareAuditorReview(ctx: GraphToolContext, propositions: readon
 				"An unmatched finding can remain new; a continuation is an option, not a requirement to keep searching. " +
 				"There is no cross-call suppression: repeating a request returns its full page again.",
 			parameters: findInput,
-			execute: serverExecute("find_candidates", findInput, async (input) => lookup(input.propositions)),
+			execute: serverExecute("find_candidates", findInput, async (input) => lookupAsync(input.propositions)),
 		},
 		list_sessions: {
 			name: "list_sessions",
@@ -201,16 +244,44 @@ export function prepareAuditorReview(ctx: GraphToolContext, propositions: readon
 				"(deciding whether a new proposition is really one of these).",
 			parameters: listPropositionsInput,
 			execute: serverExecute("list_propositions", listPropositionsInput, async ({ session }): Promise<string> => {
-				const propositions = await graphSessionPropositions(deps, session);
-				if (propositions.length === 0) return `No propositions born in session "${session}". Call list_sessions for the current ids.`;
-				const nodes = new Map(graphNodes(deps.graphStore).map((n) => [n.id, n]));
-				const lines = propositions.map((p) => {
+				const sessionPropositions = await graphSessionPropositions(deps, session);
+				if (sessionPropositions.length === 0) return `No propositions born in session "${session}". Call list_sessions for the current ids.`;
+				const nodes = new Map((await loadGraphNodes(deps.graphStore)).map((n) => [n.id, n]));
+				const lines = sessionPropositions.map((p) => {
 					const node = nodes.get(p.nodeId);
 					return `- ${p.nodeId} :: ${p.name}\n  statement: ${node?.statement ?? "(unknown)"}`;
 				});
-				return `${propositions.length} proposition(s) born in this session:\n${lines.join("\n")}`;
+				return `${sessionPropositions.length} proposition(s) born in this session:\n${lines.join("\n")}`;
 			}),
 		},
 	};
 	return { initialCandidates, tools };
+}
+
+/** Prepare the first page in code, and keep all continuations bound to this
+ * audit's immutable queries. A new search cannot accidentally inherit an old
+ * offset. Tokens are opaque, per-audit and stable when a request is repeated;
+ * none of this suppresses previously returned records.
+ *
+ * Sync wrapper kept for in-process fs/test callers (or callers supplying
+ * `preloadedNodes`); async stores (PostgreSQL) should use
+ * `prepareAuditorReviewAsync`. */
+export function prepareAuditorReview(
+	ctx: GraphToolContext,
+	propositions: readonly CandidateProposition[] = [],
+	preloadedNodes?: readonly GraphNode[],
+): AuditorReview {
+	return buildAuditorReview(ctx, propositions, preloadedNodes);
+}
+
+/** Async version of `prepareAuditorReview` for Promise-returning stores
+ *  (PostgreSQL): awaits `loadGraphNodes` before building the initial candidate
+ *  page and tools, never calling `expectSync`. */
+export async function prepareAuditorReviewAsync(
+	ctx: GraphToolContext,
+	propositions: readonly CandidateProposition[] = [],
+	preloadedNodes?: readonly GraphNode[],
+): Promise<AuditorReview> {
+	const nodes = preloadedNodes ?? (propositions.length > 0 ? await loadGraphNodes(ctx.graphStore) : undefined);
+	return buildAuditorReview(ctx, propositions, nodes);
 }
