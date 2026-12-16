@@ -36,14 +36,43 @@ export interface NotifySource {
 }
 
 export function openEventsChannel(): NotifySource {
-	const es = new EventSource("/api/events");
+	if (typeof globalThis.EventSource !== "function") {
+		return {
+			close: () => {},
+			onOpen: () => {},
+			onEvent: () => {},
+		};
+	}
+	const es = new globalThis.EventSource("/api/events");
+	let closed = false;
+	const listeners: Array<{ name: string; listener: (ev: Event) => void }> = [];
 	return {
-		close: () => es.close(),
+		close: () => {
+			if (closed) return;
+			closed = true;
+			es.onopen = null;
+			if (typeof es.removeEventListener === "function") {
+				for (const { name, listener } of listeners) {
+					es.removeEventListener(name, listener);
+				}
+			}
+			listeners.length = 0;
+			es.close();
+		},
 		onOpen: (cb) => {
-			es.onopen = () => cb();
+			if (closed) return;
+			es.onopen = () => {
+				if (!closed) cb();
+			};
 		},
 		onEvent: (name, cb) => {
-			es.addEventListener(name, (ev) => cb((ev as MessageEvent).data));
+			if (closed) return;
+			const listener = (ev: Event) => {
+				if (closed) return;
+				cb((ev as MessageEvent).data as string);
+			};
+			listeners.push({ name, listener });
+			es.addEventListener(name, listener);
 		},
 	};
 }
@@ -85,6 +114,7 @@ export function createNotifyHub() {
 				return;
 			}
 			for (const cb of Array.from(set)) {
+				if (!set.has(cb)) continue;
 				try {
 					(cb as unknown as (data: unknown) => void)(payload);
 				} catch (err) {
@@ -94,6 +124,7 @@ export function createNotifyHub() {
 		},
 		fireOpen() {
 			for (const cb of Array.from(resyncs)) {
+				if (!resyncs.has(cb)) continue;
 				try {
 					cb();
 				} catch (err) {
@@ -107,9 +138,22 @@ export function createNotifyHub() {
 /** Wire one source into a hub — the provider's ENTIRE effect body, factored
  *  out so the wiring is testable without React. Returns the disconnect. */
 export function wireSource(source: NotifySource, hub: ReturnType<typeof createNotifyHub>): () => void {
-	for (const name of SERVER_EVENT_TYPES) source.onEvent(name, (raw) => hub.dispatch(name, raw));
-	source.onOpen(() => hub.fireOpen());
-	return () => source.close();
+	let closed = false;
+	for (const name of SERVER_EVENT_TYPES) {
+		source.onEvent(name, (raw) => {
+			if (closed) return;
+			hub.dispatch(name, raw);
+		});
+	}
+	source.onOpen(() => {
+		if (closed) return;
+		hub.fireOpen();
+	});
+	return () => {
+		if (closed) return;
+		closed = true;
+		source.close();
+	};
 }
 
 // ── the React glue ──────────────────────────────────────────────────────────
@@ -135,8 +179,12 @@ export function useServerEvent<K extends ServerEventType>(type: K, cb: (payload:
 	const cbRef = useRef(cb);
 	cbRef.current = cb;
 	useEffect(() => {
-		const off = hub.subscribe(type, (payload) => cbRef.current(payload));
+		let active = true;
+		const off = hub.subscribe(type, (payload) => {
+			if (active) cbRef.current(payload);
+		});
 		return () => {
+			active = false;
 			off();
 		};
 	}, [hub, type]);
@@ -150,8 +198,12 @@ export function useServerResync(cb: () => void): void {
 	const cbRef = useRef(cb);
 	cbRef.current = cb;
 	useEffect(() => {
-		const off = hub.onResync(() => cbRef.current());
+		let active = true;
+		const off = hub.onResync(() => {
+			if (active) cbRef.current();
+		});
 		return () => {
+			active = false;
 			off();
 		};
 	}, [hub]);

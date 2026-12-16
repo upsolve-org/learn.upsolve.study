@@ -120,12 +120,13 @@ export function ActivityProvider({ children }: { children: React.ReactNode }) {
 
 	useEffect(() => {
 		let alive = true;
+		const controller = new AbortController();
 		void (async () => {
 			try {
-				const res = await fetch("/api/activity");
+				const res = await fetch("/api/activity", { signal: controller.signal });
 				if (res.ok) {
-					const data = (await res.json()) as Partial<ActivityFeed>;
-					if (alive)
+					const data = (await res.json()) as Partial<ActivityFeed> | null;
+					if (alive && data && typeof data === "object")
 						setFeed({ jobs: data.jobs ?? [], pluginWorkers: data.pluginWorkers ?? [], extractions: data.extractions ?? [] });
 				}
 			} catch {
@@ -134,6 +135,7 @@ export function ActivityProvider({ children }: { children: React.ReactNode }) {
 		})();
 		return () => {
 			alive = false;
+			controller.abort();
 		};
 	}, [nonce]);
 
@@ -317,8 +319,39 @@ const KIND_ICON: Record<JobKind, typeof SearchIcon> = {
 	plugin: BotIcon,
 };
 
-/** Abort states per blob id: pending (fired) / failed (backend absent). */
-type AbortState = "pending" | "failed";
+/** Abort states per blob id: pending (in flight / stopping) or failed (recoverable alert). */
+type AbortState =
+	| { status: "pending" }
+	| { status: "failed"; message: string };
+
+async function readAbortErrorMessage(res: Response): Promise<string> {
+	const fallback = `Abort failed (${res.status}).`;
+	try {
+		const text = (await res.text()).trim();
+		if (!text) return fallback;
+		const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+		const isHtml =
+			contentType.includes("text/html") ||
+			contentType.includes("application/xhtml") ||
+			/^\s*(?:<!doctype\s+html\b|<html[\s>]|<head[\s>]|<body[\s>])/i.test(text);
+		if (isHtml) return fallback;
+		if (text.startsWith("{")) {
+			try {
+				const parsed = JSON.parse(text) as { error?: unknown; message?: unknown } | null;
+				if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+					if (typeof parsed.error === "string" && parsed.error.trim()) return parsed.error.trim();
+					if (typeof parsed.message === "string" && parsed.message.trim()) return parsed.message.trim();
+				}
+				return fallback;
+			} catch {
+				return fallback;
+			}
+		}
+		return text;
+	} catch {
+		return fallback;
+	}
+}
 
 export function ActivitySection({ feed: feedProp }: { feed?: ActivityFeed }) {
 	const ctx = useContext(ActivityContext);
@@ -327,6 +360,26 @@ export function ActivitySection({ feed: feedProp }: { feed?: ActivityFeed }) {
 	const blobs = useMemo(() => toBlobs(feed), [feed]);
 	const [openBlob, setOpenBlob] = useState<string | null>(null); // detail, inline-expanded
 	const [abortStates, setAbortStates] = useState<Record<string, AbortState>>({});
+	const inFlightAbortsRef = useRef<Set<string>>(new Set());
+	const mountedRef = useRef(true);
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
+	useEffect(() => {
+		const liveIds = new Set(blobs.map((b) => b.id));
+		setAbortStates((prev) => {
+			const keys = Object.keys(prev);
+			if (keys.every((id) => liveIds.has(id))) return prev;
+			const next: Record<string, AbortState> = {};
+			for (const id of keys) {
+				if (liveIds.has(id)) next[id] = prev[id]!;
+			}
+			return next;
+		});
+	}, [blobs]);
 	const now = useNow(blobs.length > 0);
 	// Refs for stable abort handlers (no re-created closures per tick).
 	const abortRef = useRef({ blobs, refresh, setAbortStates });
@@ -337,9 +390,21 @@ export function ActivitySection({ feed: feedProp }: { feed?: ActivityFeed }) {
 		return priced.length === 0 ? null : priced.reduce((a, c) => a + c, 0);
 	}, [blobs]);
 
+	const dismissAbortError = useCallback((id: string) => {
+		setAbortStates((s) => {
+			if (!(id in s)) return s;
+			const { [id]: _drop, ...rest } = s;
+			return rest;
+		});
+	}, []);
+
 	const abort = useCallback(async (blob: ActivityBlob) => {
+		// Synchronous per-item latch: rapid double-clicks before React commits
+		// `disabled` never fire duplicate POST /api/activity/abort requests.
+		if (inFlightAbortsRef.current.has(blob.id)) return;
+		inFlightAbortsRef.current.add(blob.id);
 		const { setAbortStates: set } = abortRef.current;
-		set((s) => ({ ...s, [blob.id]: "pending" }));
+		set((s) => ({ ...s, [blob.id]: { status: "pending" } }));
 		try {
 			const res = await fetch("/api/activity/abort", {
 				method: "POST",
@@ -351,6 +416,7 @@ export function ActivitySection({ feed: feedProp }: { feed?: ActivityFeed }) {
 					id: blob.process === "extraction" ? blob.chatId : blob.id,
 				}),
 			});
+			if (!mountedRef.current) return;
 			if (!res.ok) {
 				// 404 not_found / 409 not_running: the process is already gone —
 				// the desired end state. Refresh and clear; nothing to report.
@@ -362,11 +428,17 @@ export function ActivitySection({ feed: feedProp }: { feed?: ActivityFeed }) {
 					});
 					return;
 				}
-				throw new Error(String(res.status));
+				const message = await readAbortErrorMessage(res);
+				if (!mountedRef.current) return;
+				set((s) => ({ ...s, [blob.id]: { status: "failed", message } }));
+				return;
 			}
 			abortRef.current.refresh();
 		} catch {
-			set((s) => ({ ...s, [blob.id]: "failed" }));
+			if (!mountedRef.current) return;
+			set((s) => ({ ...s, [blob.id]: { status: "failed", message: "Abort failed — network error. Try again." } }));
+		} finally {
+			inFlightAbortsRef.current.delete(blob.id);
 		}
 	}, []);
 
@@ -376,18 +448,18 @@ export function ActivitySection({ feed: feedProp }: { feed?: ActivityFeed }) {
 	// rows match the session rows' hover. Empty means empty: the header sits
 	// alone (the cost span is population, not decoration).
 	return (
-		<section data-testid="activity-section" className="border-t border-border px-3 pb-3 pt-2">
-			<div className="mb-1 flex items-center gap-1.5 text-xs uppercase tracking-widest text-muted-foreground/70">
-				<ActivityIcon className="size-3" />
-				Background agents
+		<section data-testid="activity-section" className="min-w-0 border-t border-border px-3 pb-3 pt-2">
+			<div className="mb-1 flex min-w-0 items-center gap-1.5 text-xs uppercase tracking-widest text-muted-foreground/70">
+				<ActivityIcon className="size-3 shrink-0" aria-hidden="true" />
+				<span className="min-w-0 truncate">Background agents</span>
 				{blobs.length > 0 && (
-					<span className="ml-auto tabular-nums" data-testid="activity-total-cost" title="Total running cost (inferred)">
+					<span className="ml-auto shrink-0 tabular-nums" data-testid="activity-total-cost" title="Total running cost (inferred)">
 						{planCostLabel(totalCost, subscriptionLabels(blobs.map((blob) => blob.model)))}
-				</span>
+					</span>
 				)}
 			</div>
 			{blobs.length > 0 && (
-				<div className="flex max-h-[40dvh] flex-col gap-1 overflow-y-auto">
+				<div className="flex max-h-[40dvh] min-w-0 flex-col gap-1 overflow-y-auto">
 					{blobs.map((blob) => (
 						<ActivityBlobRow
 							key={blob.id}
@@ -397,15 +469,16 @@ export function ActivitySection({ feed: feedProp }: { feed?: ActivityFeed }) {
 							onToggleDetail={() => setOpenBlob((id) => (id === blob.id ? null : blob.id))}
 							abortState={abortStates[blob.id]}
 							onAbort={() => void abort(blob)}
+							onDismissError={() => dismissAbortError(blob.id)}
 						/>
 					))}
-			</div>
+				</div>
 			)}
 		</section>
 	);
 }
 
-/** One blob: icon + elapsed + cost on the face; click → detail popover. */
+/** One blob: icon + elapsed + cost on the face; click → inline detail. */
 function ActivityBlobRow({
 	blob,
 	now,
@@ -413,6 +486,7 @@ function ActivityBlobRow({
 	onToggleDetail,
 	abortState,
 	onAbort,
+	onDismissError,
 }: {
 	blob: ActivityBlob;
 	now: number;
@@ -420,6 +494,7 @@ function ActivityBlobRow({
 	onToggleDetail: () => void;
 	abortState: AbortState | undefined;
 	onAbort: () => void;
+	onDismissError: () => void;
 }) {
 	const Icon = blob.process === "extraction" ? WaypointsIcon : (blob.jobKind && KIND_ICON[blob.jobKind]) || BotIcon;
 	const label =
@@ -436,102 +511,142 @@ function ActivityBlobRow({
 							: blob.jobKind === "plugin"
 								? "Plugin worker"
 								: "Sub-agent";
+	const pending = abortState?.status === "pending";
+	const failedMessage = abortState?.status === "failed" ? abortState.message : null;
 	return (
 		<div
 			data-testid={`activity-blob-${blob.process}`}
 			data-activity-id={blob.id}
-			className="relative rounded-lg px-2 py-1.5 text-xs transition-colors hover:bg-accent"
+			className="min-w-0 rounded-lg px-2 py-1.5 text-xs transition-colors hover:bg-accent"
 		>
-			<button
-				type="button"
-				onClick={onToggleDetail}
-				aria-expanded={detailOpen}
-				className="flex w-full items-center gap-2 pr-7 text-left"
-			>
-				<Icon className="size-3.5 shrink-0 text-muted-foreground" />
-				<span className="min-w-0 flex-1">
-					<span className="block truncate font-medium text-card-foreground">{blob.title}</span>
-					{blob.activity ? (
-						<span className="block truncate text-muted-foreground" title={blob.activity}>
-							{blob.activity}
+			<div className="flex min-w-0 items-center gap-1">
+				<button
+					type="button"
+					onClick={onToggleDetail}
+					aria-expanded={detailOpen}
+					aria-label={`${detailOpen ? "Hide" : "Show"} details for ${label} in ${blob.title}`}
+					className="flex min-w-0 flex-1 items-center gap-2 rounded-md text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+				>
+					<Icon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+					<span className="min-w-0 flex-1">
+						<span className="block truncate font-medium text-card-foreground" title={blob.title}>
+							{blob.title}
 						</span>
-					) : (
-						<span className="block truncate text-muted-foreground/80">{label}</span>
-					)}
-				</span>
-				<span className="flex shrink-0 items-center gap-2 tabular-nums text-muted-foreground">
-					<span data-testid="activity-blob-cost">{planCostLabel(blob.cost, subscriptionLabel(blob.model))}</span>
-					<span data-testid="activity-blob-elapsed">{formatElapsed(now - blob.startedAt)}</span>
-				</span>
-			</button>
-			{/* The explicit END always on the blob's face (SCOPE) — the popover
-			    is for DETAIL, not the control. A failed abort locks the button and
-			    says why; a succeeded one just makes the blob vanish on refresh. */}
-			<button
-				type="button"
-				data-testid="activity-abort"
-				onClick={onAbort}
-				disabled={abortState !== undefined}
-				title={abortState === "failed" ? "Abort failed — try again" : "End this background process"}
-				aria-label={`End ${label} in ${blob.title}`}
-				className="absolute right-1 top-1/2 -translate-y-1/2 rounded-md p-1 text-muted-foreground/70 transition-colors hover:bg-destructive/10 hover:text-destructive disabled:opacity-50"
-			>
-				<SquareIcon className="size-3" />
-			</button>
+						{blob.activity ? (
+							<span className="block truncate text-muted-foreground" title={blob.activity}>
+								{blob.activity}
+							</span>
+						) : (
+							<span className="block truncate text-muted-foreground/80">{label}</span>
+						)}
+					</span>
+					<span className="flex shrink-0 items-center gap-2 tabular-nums text-muted-foreground">
+						<span data-testid="activity-blob-cost">{planCostLabel(blob.cost, subscriptionLabel(blob.model))}</span>
+						<span data-testid="activity-blob-elapsed">{formatElapsed(now - blob.startedAt)}</span>
+					</span>
+				</button>
+				{/* The explicit END always on the blob's face (SCOPE) — the detail
+				    panel is for inspection, not the control. Failed aborts re-enable
+				    the button and surface an accessible alert for retry/dismissal. */}
+				<button
+					type="button"
+					data-testid="activity-abort"
+					onClick={onAbort}
+					disabled={pending}
+					aria-busy={pending || undefined}
+					title={failedMessage ? `${failedMessage} — click to retry` : pending ? "Stopping…" : "End this background process"}
+					aria-label={`End ${label} in ${blob.title}`}
+					className="shrink-0 rounded-md p-1 text-muted-foreground/70 transition-colors hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+				>
+					<SquareIcon className="size-3" aria-hidden="true" />
+				</button>
+			</div>
+
+			{failedMessage && (
+				<div
+					role="alert"
+					data-testid="activity-abort-error"
+					className="mt-1 flex min-w-0 flex-wrap items-center justify-between gap-1.5 rounded-md border border-destructive/40 bg-destructive/10 px-2 py-1 text-[11px] text-destructive"
+				>
+					<span className="min-w-0 flex-1 break-words">{failedMessage}</span>
+					<span className="flex shrink-0 items-center gap-2">
+						<button
+							type="button"
+							data-testid="activity-abort-retry"
+							onClick={onAbort}
+							aria-label={`Retry ending ${label} in ${blob.title}`}
+							className="rounded-sm underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+						>
+							Retry
+						</button>
+						<button
+							type="button"
+							data-testid="activity-abort-dismiss"
+							onClick={onDismissError}
+							aria-label={`Dismiss abort error for ${blob.title}`}
+							className="rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+						>
+							Dismiss
+						</button>
+					</span>
+				</div>
+			)}
 
 			{detailOpen && (
 				<div
 					data-testid="activity-blob-detail"
-					className="mt-1 flex flex-col gap-1 rounded-lg bg-accent/40 p-2 text-muted-foreground"
+					className="mt-1 flex min-w-0 flex-col gap-1 rounded-lg bg-accent/40 p-2 text-muted-foreground"
 				>
-					<div className="mb-1.5 flex items-center gap-2">
-						<Icon className="size-3.5 text-muted-foreground" />
-						<span className="font-medium">{label}</span>
-						<span className="ml-auto tabular-nums text-muted-foreground">
+					<div className="mb-1.5 flex min-w-0 items-center gap-2">
+						<Icon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+						<span className="min-w-0 truncate font-medium">{label}</span>
+						<span className="ml-auto shrink-0 tabular-nums text-muted-foreground">
 							{formatElapsed(now - blob.startedAt)}
 						</span>
 					</div>
-					<div className="flex flex-col gap-1 text-muted-foreground">
-						<div className="truncate text-card-foreground" title={blob.title}>
+					<div className="flex min-w-0 flex-col gap-1 text-muted-foreground">
+						<div className="min-w-0 truncate text-card-foreground" title={blob.title}>
 							{blob.title}
 						</div>
-						{blob.activity && <div className="break-words">{blob.activity}</div>}
-						<div className="flex justify-between gap-2">
-							<span>Cost</span>
-							<span className="tabular-nums text-card-foreground">
+						{blob.activity && <div className="min-w-0 break-words">{blob.activity}</div>}
+						<div className="flex min-w-0 justify-between gap-2">
+							<span className="shrink-0">Cost</span>
+							<span className="min-w-0 truncate tabular-nums text-card-foreground">
 								{planCostLabel(blob.cost, subscriptionLabel(blob.model))}
 							</span>
 						</div>
-						<div className="flex justify-between gap-2">
-							<span>Context</span>
-							<span className="tabular-nums text-card-foreground" data-testid="activity-blob-context">
+						<div className="flex min-w-0 justify-between gap-2">
+							<span className="shrink-0">Context</span>
+							<span className="min-w-0 truncate tabular-nums text-card-foreground" data-testid="activity-blob-context">
 								{blob.context === null
 									? "—"
 									: `${formatTokens(blob.context.used)} / ${formatTokens(blob.context.limit)}`}
 							</span>
 						</div>
 						{blob.model && (
-							<div className="flex justify-between gap-2">
-								<span>Model</span>
-								<span className="truncate text-card-foreground">{blob.model}</span>
+							<div className="flex min-w-0 justify-between gap-2">
+								<span className="shrink-0">Model</span>
+								<span className="min-w-0 truncate text-card-foreground" title={blob.model}>
+									{blob.model}
+								</span>
 							</div>
 						)}
 						{blob.steps !== undefined && (
-							<div className="flex justify-between gap-2">
-								<span>Steps</span>
-								<span className="tabular-nums text-card-foreground">{blob.steps}</span>
+							<div className="flex min-w-0 justify-between gap-2">
+								<span className="shrink-0">Steps</span>
+								<span className="shrink-0 tabular-nums text-card-foreground">{blob.steps}</span>
 							</div>
 						)}
 						{blob.chatId && (
-							<a href={`/chat/${blob.chatId}`} className="text-primary hover:underline">
+							<a
+								href={`/chat/${blob.chatId}`}
+								className="w-fit rounded-sm text-primary hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+							>
 								Open session →
 							</a>
 						)}
 					</div>
-					<div className="mt-2 text-muted-foreground/80">
-					{abortState === "failed" && "Abort failed — try again"}
-					{abortState === "pending" && "Stopping…"}
-				</div>
+					{pending && <div className="mt-2 text-muted-foreground/80">Stopping…</div>}
 				</div>
 			)}
 		</div>
