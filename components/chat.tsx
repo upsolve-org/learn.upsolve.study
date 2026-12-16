@@ -103,7 +103,7 @@ import { createPluginSessionActionContext, type PluginSessionViewInput } from "@
 import type { SessionInputViewReader, SessionViewTargets, NativeQuestionViewState, ViewReaderRef } from "./session-view-readers";
 import type { JobRecord, Phase3, QuestionAnswerData, QuestionFormDraft, TurnUsage, SessionPricing } from "@/src/core";
 import type { LhViewMessage } from "@/src/core";
-import { PhaseChip, PhaseDivider } from "@/components/phase-divider";
+import { PhaseChip, PhaseDivider, planNodeCountFrom } from "@/components/phase-divider";
 import {
 	CompactionCutDivider,
 	CompactionMomentDivider,
@@ -252,6 +252,28 @@ export function PendingTurnIndicator({ evaluating }: { evaluating: boolean }) {
 
 function isSubagentSteer(m: LhViewMessage): boolean {
 	return (m.metadata as { subagentResult?: unknown } | undefined)?.subagentResult != null;
+}
+
+/** Whether a `step-start` part should render the plain step hairline.
+ *  The first step never draws one, a `teachBoundary` draws its PhaseDivider
+ *  instead, and a step opening into a `data-plan-block` suppresses the
+ *  hairline so dividers do not stack right above the plan diagram. */
+export function shouldRenderStepSeparator(
+	parts: ReadonlyArray<{ type: string; state?: string }>,
+	pi: number,
+	teachBoundary: boolean,
+): boolean {
+	if (teachBoundary || pi <= 0) return false;
+	const next = parts[pi + 1];
+	if (next?.type === "data-plan-block") return false;
+	if (
+		next?.type === "tool-plan_init" &&
+		next.state === "output-available" &&
+		parts[pi + 2]?.type === "data-plan-block"
+	) {
+		return false;
+	}
+	return true;
 }
 
 /**
@@ -1819,7 +1841,7 @@ export function Chat({
 								// Wave D grouping merged the whole probe into one giant
 								// assistant group — is gone). Never a user bubble: the wake is
 								// scaffolding; the model-facing instruction lives in the adapter.
-								<PhaseDivider key={m.id || `m-${mi}`} phase="plan" />
+								<PhaseDivider key={m.id || `m-${mi}`} phase="plan" nodeCount={planNodeCountFrom(messages, mi + 1)} />
 							) : m.role === "user" && m.parts.length > 0 && m.parts.every((p) => p.type.startsWith("data-")) ? (
 								// Marker cards (custom messages, 2026-10-04): user-side
 								// scaffolding — the graph-context pick, the practice
@@ -1972,7 +1994,11 @@ export function Chat({
 													case "step-start":
 														return <Fragment key={`step-${pi}`}>
 															{renderSideEntry(sideEntries.get(m.id)?.get(pi))}
-															{teachBoundary ? <PhaseDivider phase="teach" /> : pi > 0 ? <Separator className="my-3" /> : null}
+															{teachBoundary ? (
+																<PhaseDivider phase="teach" />
+															) : shouldRenderStepSeparator(m.parts, pi, teachBoundary) ? (
+																<Separator className="my-3" />
+															) : null}
 														</Fragment>;
 													case "data-plan-block":
 														// The plan in the chat (wave 4): a frozen snapshot
