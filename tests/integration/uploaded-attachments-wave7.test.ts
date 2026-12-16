@@ -822,6 +822,8 @@ describe(
 					const freshPdfA = makePdfBytes(`fresh-a-${runTag}`, 82);
 					const expiredPdfB = makePdfBytes(`expired-b-${runTag}`, 123);
 
+					const prevTtlDays = process.env.ATTACHMENT_TTL_DAYS;
+					process.env.ATTACHMENT_TTL_DAYS = "7";
 					try {
 						// Save local attachments first so any opportunistic sweep runs before backdating.
 						const localA = await runAsOwner(ownerA, () =>
@@ -922,6 +924,8 @@ describe(
 						);
 						assert.deepEqual(new Uint8Array(ownerBLocalStillReadable.bytes), expiredPdfB);
 					} finally {
+						if (prevTtlDays === undefined) delete process.env.ATTACHMENT_TTL_DAYS;
+						else process.env.ATTACHMENT_TTL_DAYS = prevTtlDays;
 						await cleanupOwners(db, s3BlobStore, dataDir, [ownerA, ownerB], createdKeys);
 					}
 				},
