@@ -26,6 +26,16 @@ export function hasDatabaseUrl(env: Env = process.env): boolean {
 	return Boolean(env.DATABASE_URL?.trim());
 }
 
+function createPool(connectionString: string): Pool {
+	const pool = new Pool({ connectionString, ...POOL_SETTINGS });
+	// Idle backend disconnects emit 'error' on the Pool; without a listener
+	// Node terminates the process with an unhandled error event.
+	pool.on("error", (error) => {
+		console.error("[pg] idle pool client error:", error);
+	});
+	return pool;
+}
+
 /**
  * The shared pool for the default DATABASE_URL. An explicit connection string
  * (the migration script's target, or a test) gets its own untracked pool.
@@ -33,9 +43,9 @@ export function hasDatabaseUrl(env: Env = process.env): boolean {
 export function getPgPool(connectionString?: string): Pool {
 	const url = (connectionString ?? process.env.DATABASE_URL ?? "").trim();
 	if (!url) throw new Error("DATABASE_URL is not configured.");
-	if (connectionString) return new Pool({ connectionString: url, ...POOL_SETTINGS });
+	if (connectionString) return createPool(url);
 	if (globalThis.__lhPgPool && globalThis.__lhPgPoolUrl === url) return globalThis.__lhPgPool;
-	globalThis.__lhPgPool = new Pool({ connectionString: url, ...POOL_SETTINGS });
+	globalThis.__lhPgPool = createPool(url);
 	globalThis.__lhPgPoolUrl = url;
 	return globalThis.__lhPgPool;
 }
@@ -66,8 +76,14 @@ export async function runMigrations(pool: Pool = getPgPool(), migrationsDir?: st
 	const dir = migrationsDir ?? path.join(/* turbopackIgnore: true */ process.cwd(), "db", "migrations");
 	const files = (await readdir(dir)).filter((name) => name.endsWith(".sql")).sort();
 	const client = await pool.connect();
+	let destroyClient: Error | boolean = false;
 	try {
-		await client.query("SELECT pg_advisory_lock($1)", [MIGRATION_LOCK_KEY]);
+		try {
+			await client.query("SELECT pg_advisory_lock($1)", [MIGRATION_LOCK_KEY]);
+		} catch (lockError) {
+			destroyClient = lockError instanceof Error ? lockError : true;
+			throw lockError;
+		}
 		try {
 			// The tracking table must exist before we can decide what to run; the
 			// migration itself also creates it (idempotently) for a fresh database.
@@ -81,22 +97,40 @@ export async function runMigrations(pool: Pool = getPgPool(), migrationsDir?: st
 			for (const version of files) {
 				if (applied.has(version)) continue;
 				const sql = await readFile(path.join(/* turbopackIgnore: true */ dir, version), "utf8");
+				let inTransaction = false;
 				try {
 					await client.query("BEGIN");
+					inTransaction = true;
 					await client.query(sql);
 					await client.query("INSERT INTO schema_migrations (version) VALUES ($1) ON CONFLICT DO NOTHING", [version]);
 					await client.query("COMMIT");
+					inTransaction = false;
 					ran.push(version);
 				} catch (error) {
-					await client.query("ROLLBACK");
+					if (inTransaction) {
+						try {
+							await client.query("ROLLBACK");
+						} catch (rollbackError) {
+							destroyClient = rollbackError instanceof Error ? rollbackError : true;
+						}
+					} else {
+						destroyClient = error instanceof Error ? error : true;
+					}
 					throw error;
 				}
 			}
 			return ran;
 		} finally {
-			await client.query("SELECT pg_advisory_unlock($1)", [MIGRATION_LOCK_KEY]);
+			try {
+				await client.query("SELECT pg_advisory_unlock($1)", [MIGRATION_LOCK_KEY]);
+			} catch (unlockError) {
+				if (!destroyClient) {
+					destroyClient = unlockError instanceof Error ? unlockError : true;
+				}
+			}
 		}
 	} finally {
-		client.release();
+		if (destroyClient) client.release(destroyClient);
+		else client.release();
 	}
 }

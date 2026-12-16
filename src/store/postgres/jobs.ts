@@ -7,32 +7,18 @@
  * write emits jobs-changed (the dispatch cards retire their poll on it).
  */
 
-import type { Pool, PoolClient } from "pg";
+import type { Pool } from "pg";
 import { emit } from "../../core/events.ts";
 import type { CreateJobInit, JobPatch, JobStore } from "../../core/ports.ts";
 import type { JobRecord } from "../../core/contracts.ts";
 import { pgOwner } from "./owner.ts";
+import { withTx } from "./tx.ts";
 
 function parseJob(value: unknown): JobRecord | null {
 	if (typeof value === "string") {
 		try { return JSON.parse(value) as JobRecord; } catch { return null; }
 	}
 	return value && typeof value === "object" ? (value as JobRecord) : null;
-}
-
-async function withTx<T>(pool: Pool, fn: (client: PoolClient) => Promise<T>): Promise<T> {
-	const client = await pool.connect();
-	try {
-		await client.query("BEGIN");
-		const result = await fn(client);
-		await client.query("COMMIT");
-		return result;
-	} catch (error) {
-		await client.query("ROLLBACK");
-		throw error;
-	} finally {
-		client.release();
-	}
 }
 
 export function createPostgresJobStore(pool: Pool): JobStore {
