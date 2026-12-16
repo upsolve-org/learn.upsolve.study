@@ -119,9 +119,9 @@ export interface PiTurnSubscriber {
  *  the reattach stream are both subscribers onto it. */
 export interface PiTurnHandle {
 	/** A fresh subscriber stream: FULL replay of the log, then live events
-	 *  until the turn settles (ending [DONE]). Cancelling it detaches the
-	 *  view only — the turn runs on. */
-	subscribe(): ReadableStream<Uint8Array>;
+	 *  until the turn settles (ending [DONE]). Cancelling it (or aborting an
+	 *  optional client signal) detaches the view only — the turn runs on. */
+	subscribe(signal?: AbortSignal): ReadableStream<Uint8Array>;
 	/** The remote kill — the ONLY way a running turn dies early: sawAbort +
 	 *  agent.abort(); the loop's agent_end does the rest (the settle seam
 	 *  persists the partial transcript to every listener). */
@@ -130,6 +130,10 @@ export interface PiTurnHandle {
 
 export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 	const { agent, onError, onFinish, onSettleError, onSettleFailure, usedToolCallIds, updateFlushMs = 100, requestCycle } = spec;
+	const flushMs =
+		typeof updateFlushMs === "number" && Number.isFinite(updateFlushMs) && updateFlushMs >= 0
+			? updateFlushMs
+			: 100;
 	const uniquifier = usedToolCallIds ? new ToolCallIdUniquifier(usedToolCallIds) : undefined;
 	const questions = pluginQuestionLedgerFor(agent);
 
@@ -191,7 +195,7 @@ export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 		// this boundary event on the wire, never after it.
 		flushPending();
 		log.push(event);
-		for (const sub of subscribers) sub.push(event);
+		for (const sub of Array.from(subscribers)) sub.push(event);
 	};
 
 	let flushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -200,27 +204,33 @@ export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 			clearTimeout(flushTimer);
 			flushTimer = undefined;
 		}
-		if (pending.size === 0) return;
+		if (settled || pending.size === 0) return;
 		const batch = [...pending.values()];
 		pending.clear();
-		for (const sub of subscribers) for (const event of batch) sub.push(event);
+		for (const sub of Array.from(subscribers)) for (const event of batch) sub.push(event);
 	};
 	const armFlush = () => {
 		if (flushTimer !== undefined) return;
 		flushTimer = setTimeout(() => {
 			flushTimer = undefined;
 			flushPending();
-		}, updateFlushMs);
+		}, flushMs);
 		// Never holds the process (or the test runner) open for a straggler.
 		(flushTimer as { unref?: () => void }).unref?.();
 	};
+	let unsubscribeAgent: (() => void) | undefined;
 	const closeAll = () => {
 		if (settled) return;
 		// Order to the very end: the last pending snapshot precedes [DONE].
 		flushPending();
 		settled = true;
-		for (const sub of subscribers) sub.done();
+		for (const sub of Array.from(subscribers)) sub.done();
 		subscribers.clear();
+		if (typeof unsubscribeAgent === "function") {
+			const off = unsubscribeAgent;
+			unsubscribeAgent = undefined;
+			try { off(); } catch { /* ignore unsubscribe errors after settle */ }
+		}
 	};
 	// The settle seam: the record write is the agent's OWN final state
 	// (native history — signatures, usage, provider stamps all real).
@@ -247,14 +257,21 @@ export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 			try { await onSettleFailure?.(err, reportedErrorText); }
 			catch (cleanupError) { console.error("[turn] settlement cleanup failed:", cleanupError); }
 			if (reportedErrorText === undefined) {
-				reportedErrorText = onSettleError?.(err) ?? "An error occurred.";
+				try { reportedErrorText = onSettleError?.(err) ?? "An error occurred."; }
+				catch (reportError) {
+					console.error("[turn] settlement error mapper failed:", reportError);
+					reportedErrorText = "An error occurred.";
+				}
 				send({ type: "error", errorText: reportedErrorText });
 			}
 		}
 	})();
 	const finishSettle = async (): Promise<void> => {
-		await settleWith();
-		closeAll();
+		try {
+			await settleWith();
+		} finally {
+			closeAll();
+		}
 	};
 
 	const handle = (event: AgentEvent) => {
@@ -280,7 +297,7 @@ export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 		}
 	};
 	requestCycle?.bindRelease(handle);
-	agent.subscribe((event) => {
+	unsubscribeAgent = agent.subscribe((event) => {
 		if (!requestCycle?.hold(event)) handle(event);
 	});
 
@@ -319,41 +336,93 @@ export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 				return;
 			}
 			console.error("[turn] agent loop failed:", err);
-			reportedErrorText = onError?.(err) ?? "An error occurred.";
+			try { reportedErrorText = onError?.(err) ?? "An error occurred."; }
+			catch (reportError) {
+				console.error("[turn] error mapper failed:", reportError);
+				reportedErrorText = "An error occurred.";
+			}
 			send({ type: "error", errorText: reportedErrorText });
-			await settleWith();
-			closeAll();
+			await finishSettle();
 		}
 	})();
 
 	return {
-		subscribe() {
-			let sub: PiTurnSubscriber | undefined;
+		subscribe(signal?: AbortSignal) {
+			let detach = () => {};
 			const stream = new ReadableStream<Uint8Array>({
 				start(controller) {
+					if (signal?.aborted) {
+						try {
+							controller.close();
+						} catch {
+							/* already closed or cancelled */
+						}
+						return;
+					}
 					const encoder = new TextEncoder();
 					let closed = false;
+					let sub: PiTurnSubscriber | undefined;
+					const onAbort = () => {
+						if (closed) return;
+						detach();
+						if (controller.desiredSize === null) return;
+						try {
+							controller.close();
+						} catch {
+							/* already closed or cancelled */
+						}
+					};
+					detach = () => {
+						if (closed) return;
+						closed = true;
+						if (sub) subscribers.delete(sub);
+						signal?.removeEventListener("abort", onAbort);
+					};
 					sub = {
 						push(event) {
 							if (closed) return;
+							if (controller.desiredSize === null) {
+								detach();
+								return;
+							}
+							let encoded: Uint8Array;
 							try {
-								controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+								encoded = encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+							} catch (err) {
+								console.warn("[ui-stream] dropped unserializable turn event:", err);
+								return;
+							}
+							try {
+								controller.enqueue(encoded);
 							} catch {
 								/* reader cancelled — stop emitting, keep running */
-								closed = true;
+								detach();
 							}
 						},
 						done() {
 							if (closed) return;
-							closed = true;
+							detach();
+							if (controller.desiredSize === null) return;
 							try {
 								controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+							} catch {
+								/* already cancelled or closed */
+								return;
+							}
+							try {
 								controller.close();
 							} catch {
-								/* already cancelled */
+								/* already cancelled or closed */
 							}
 						},
 					};
+					if (signal) {
+						signal.addEventListener("abort", onAbort, { once: true });
+						if (signal.aborted) {
+							onAbort();
+							return;
+						}
+					}
 					// Attach THEN replay — synchronous, so no event can fall
 					// between replay and live (single-threaded: the agent's
 					// handle() only runs after this stack returns). The compacted
@@ -361,16 +430,19 @@ export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 					// in-flight message — the full content, once, never the chunk
 					// history (COMPACTION LAW).
 					subscribers.add(sub);
-					for (const event of log) sub.push(event);
+					for (const event of log) {
+						if (closed) break;
+						sub.push(event);
+					}
 					// A subscriber that attached after settle (the unregister
 					// race) still gets the full history + [DONE].
-					if (settled) sub.done();
+					if (settled && !closed) sub.done();
 				},
 				cancel() {
 					// THE OWNER RULING (2026-09-25): a view leaving NEVER kills
 					// the turn — only the explicit abort channel does. The turn
 					// runs on; the compacted log keeps the state for the next view.
-					if (sub) subscribers.delete(sub);
+					detach();
 				},
 			});
 			return stream;
@@ -384,15 +456,120 @@ export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 	};
 }
 
+const TURN_SSE_HEADERS = {
+	"Content-Type": "text/event-stream",
+	"Cache-Control": "no-cache, no-transform",
+	"X-Accel-Buffering": "no",
+	"X-Content-Type-Options": "nosniff",
+} as const;
+
+export interface PiTurnResponseOptions {
+	/** Optional client/request abort signal — detaches this view only (never aborts the turn). */
+	signal?: AbortSignal;
+}
+
 /** The subscriber-shaped SSE response — the POST /api/chat response and
  * GET /api/chats/[id]/stream are BOTH this: same headers, same wire
  * dialect, one protocol for the client to consume. */
-export function piTurnResponse(handle: PiTurnHandle): Response {
-	return new Response(handle.subscribe(), {
-		headers: {
-			"Content-Type": "text/event-stream",
-			"Cache-Control": "no-cache, no-transform",
-			"X-Accel-Buffering": "no",
+export function piTurnResponse(handle: PiTurnHandle, options?: PiTurnResponseOptions): Response {
+	const signal = options?.signal;
+	if (!signal) {
+		return new Response(handle.subscribe(), { headers: TURN_SSE_HEADERS });
+	}
+	if (signal.aborted) {
+		const empty = new ReadableStream<Uint8Array>({
+			start(controller) {
+				try {
+					controller.close();
+				} catch {
+					/* already closed */
+				}
+			},
+		});
+		return new Response(empty, { headers: TURN_SSE_HEADERS });
+	}
+
+	const source = handle.subscribe(signal);
+	const reader = source.getReader();
+	let finished = false;
+	let onAbort: (() => void) | undefined;
+
+	const cleanup = (cancelSource: boolean) => {
+		if (finished) return;
+		finished = true;
+		if (onAbort) signal.removeEventListener("abort", onAbort);
+		if (cancelSource) {
+			void reader.cancel().catch(() => undefined).finally(() => {
+				try {
+					reader.releaseLock();
+				} catch {
+					/* already released */
+				}
+			});
+		} else {
+			try {
+				reader.releaseLock();
+			} catch {
+				/* already released */
+			}
+		}
+	};
+
+	const stream = new ReadableStream<Uint8Array>({
+		start(controller) {
+			onAbort = () => {
+				if (finished) return;
+				cleanup(true);
+				if (controller.desiredSize === null) return;
+				try {
+					controller.close();
+				} catch {
+					/* already closed or cancelled */
+				}
+			};
+			signal.addEventListener("abort", onAbort, { once: true });
+			if (signal.aborted) onAbort();
+		},
+		async pull(controller) {
+			if (finished) return;
+			try {
+				const { done, value } = await reader.read();
+				if (finished) return;
+				if (done) {
+					cleanup(false);
+					if (controller.desiredSize !== null) {
+						try {
+							controller.close();
+						} catch {
+							/* already closed */
+						}
+					}
+					return;
+				}
+				if (controller.desiredSize === null) {
+					cleanup(true);
+					return;
+				}
+				try {
+					controller.enqueue(value);
+				} catch {
+					cleanup(true);
+				}
+			} catch {
+				cleanup(true);
+				if (controller.desiredSize !== null) {
+					try {
+						controller.close();
+					} catch {
+						/* already closed */
+					}
+				}
+			}
+		},
+		cancel() {
+			cleanup(true);
 		},
 	});
+
+	return new Response(stream, { headers: TURN_SSE_HEADERS });
 }
