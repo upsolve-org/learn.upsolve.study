@@ -35,7 +35,7 @@ const COPY: Record<AbortMode, { title: string; line: string; action: string }> =
 	},
 	question: {
 		title: "Dismiss this question?",
-		line: "Skipped — the teacher moves on without it.",
+		line: "Skipped — the teacher moves on without it. Any typed answer and notes will be discarded.",
 		action: "Dismiss",
 	},
 	problem: {

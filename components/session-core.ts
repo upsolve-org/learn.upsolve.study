@@ -1063,6 +1063,18 @@ export class SessionModel {
 		const settleDelivery = () => { if (!deliverySettled) { deliverySettled = true; onDeliverySettled?.(); } };
 		const t = text.trim();
 		if (!t && !images?.length) { settleDelivery(); return false; }
+		const sendText = () =>
+			this.send(
+				{ type: "text", text: t, ...(images?.length ? { images: images.map((image) => ({ ...image })) } : {}) },
+				onAccepted,
+				undefined,
+				settleDelivery,
+			);
+		// If the session is already in error (stream died), no live stream will
+		// drain a queued steer line — recover cleanly through send() instead.
+		if (this.statusValue === "error") {
+			return await sendText();
+		}
 		this.invalidateCanonicalReads();
 		const id = `steer_${localId()}`;
 		this.steerQueueValue = [...this.steerQueueValue, { id, text: t }];
@@ -1080,7 +1092,7 @@ export class SessionModel {
 			if (res.ok) { this.invalidateCanonicalReads(); onAccepted?.(); settleDelivery(); await res.text().catch(() => {}); return true; } // parked or delivered — the stream lands the card
 			if (res.status === 409) {
 				dropSteer();
-				return await this.send({ type: "text", text: t, ...(images?.length ? { images: images.map(image => ({ ...image })) } : {}) }, onAccepted, undefined, settleDelivery); // reuse the prepared payload
+				return await sendText(); // reuse the prepared payload
 			}
 			dropSteer();
 			settleDelivery();

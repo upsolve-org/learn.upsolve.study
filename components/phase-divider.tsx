@@ -91,3 +91,19 @@ export function planNodeCount(
 	}
 	return undefined;
 }
+
+/**
+ * The node count for a plan seam anchored at a `data-probe-handoff` marker:
+ * scans forward from `startIndex` for the first message carrying an
+ * output-available plan tree, returning `undefined` until a plan exists.
+ */
+export function planNodeCountFrom(
+	messages: ReadonlyArray<Parameters<typeof planNodeCount>[0]>,
+	startIndex: number,
+): number | undefined {
+	for (let i = startIndex; i < messages.length; i++) {
+		const count = planNodeCount(messages[i]!);
+		if (count !== undefined) return count;
+	}
+	return undefined;
+}
