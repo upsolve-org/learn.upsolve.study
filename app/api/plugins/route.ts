@@ -2,7 +2,7 @@ import { pluginTransport, operatorOnly, ownerScoped } from "@/src/server";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-function GETHandler() { return pluginTransport.list(); }
+function GETHandler(request?: Request) { return pluginTransport.list(request); }
 function POSTHandler(request: Request) { return pluginTransport.refresh(request); }
 
 // Tenancy: the body runs inside the caller's owner scope.
