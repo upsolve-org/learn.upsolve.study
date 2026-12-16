@@ -45,29 +45,80 @@ export interface SubagentJobData {
 	input?: unknown;
 }
 
+export interface StartJobQueueOptions {
+	/** Injectable PgBoss factory for unit tests. Defaults to `new PgBoss(url)`. */
+	createBoss?: (connectionString: string) => PgBoss;
+}
+
 interface QueueGlobal {
 	__lhPgQueue?: PgBoss;
+	__lhPgQueueStarting?: Promise<PgBoss | null>;
+	__lhPgQueueStopping?: Promise<void>;
+	__lhPgQueueEpoch?: number;
 }
 
 function active(): PgBoss | undefined {
 	return (globalThis as typeof globalThis & QueueGlobal).__lhPgQueue;
 }
 
+async function forceStopBoss(boss: PgBoss): Promise<void> {
+	try {
+		await boss.stop({ graceful: false });
+	} catch {
+		// Best-effort cleanup after a failed, cancelled, or degraded stop.
+	}
+}
+
 /** Start the queue (idempotent). Returns the live PgBoss (the worker uses it
  *  to register its consumer), or null when the queue is disabled. */
-export async function startJobQueue(connectionString?: string): Promise<PgBoss | null> {
+export async function startJobQueue(connectionString?: string, options?: StartJobQueueOptions): Promise<PgBoss | null> {
 	const g = globalThis as typeof globalThis & QueueGlobal;
 	if (g.__lhPgQueue) return g.__lhPgQueue;
+	if (g.__lhPgQueueStarting) return g.__lhPgQueueStarting;
 	const url = (connectionString ?? process.env.DATABASE_URL ?? "").trim();
 	if (!url || !hasDatabaseUrl({ DATABASE_URL: url }) || !postgresStorageEnabled()) return null;
 
-	const boss = new PgBoss(url);
-	boss.on("error", (error) => console.warn("[pg-queue] pg-boss error:", error));
-	await boss.start();
-	// create_queue is ON CONFLICT DO NOTHING: a restart keeps every job.
-	await boss.createQueue(SUBAGENT_QUEUE, SUBAGENT_QUEUE_OPTIONS);
-	g.__lhPgQueue = boss;
-	return boss;
+	const epoch = (g.__lhPgQueueEpoch ??= 0);
+	const starting = (async (): Promise<PgBoss | null> => {
+		if (g.__lhPgQueueStopping) await g.__lhPgQueueStopping.catch(() => undefined);
+		if (g.__lhPgQueue) return g.__lhPgQueue;
+		if (g.__lhPgQueueEpoch !== epoch) return null;
+
+		const boss = options?.createBoss ? options.createBoss(url) : new PgBoss(url);
+		boss.on("error", (error) => console.warn("[pg-queue] pg-boss error:", error));
+		boss.on("warning", (warning) => console.warn("[pg-queue] pg-boss warning:", warning));
+		try {
+			await boss.start();
+			if (g.__lhPgQueueEpoch !== epoch) {
+				await forceStopBoss(boss);
+				return null;
+			}
+			// create_queue is ON CONFLICT DO NOTHING: a restart keeps every job.
+			await boss.createQueue(SUBAGENT_QUEUE, SUBAGENT_QUEUE_OPTIONS);
+			// Ensure existing deployments pick up lease/heartbeat/retry policy updates.
+			if (typeof boss.updateQueue === "function") {
+				const { expireInSeconds, retryLimit, heartbeatSeconds } = SUBAGENT_QUEUE_OPTIONS;
+				await boss.updateQueue(SUBAGENT_QUEUE, { expireInSeconds, retryLimit, heartbeatSeconds });
+			}
+			if (g.__lhPgQueueEpoch !== epoch) {
+				await forceStopBoss(boss);
+				return null;
+			}
+			g.__lhPgQueue = boss;
+			return boss;
+		} catch (error) {
+			// Tear down any pool/timers opened by a partial start() before rethrowing.
+			await forceStopBoss(boss);
+			throw error;
+		}
+	})();
+
+	g.__lhPgQueueStarting = starting;
+	try {
+		return await starting;
+	} finally {
+		if (g.__lhPgQueueStarting === starting) g.__lhPgQueueStarting = undefined;
+	}
 }
 
 /** True when THIS process should dispatch sub-agent jobs to the worker. */
@@ -93,14 +144,45 @@ const PENDING_STATES = new Set(["created", "retry", "active"]);
 export async function subagentJobPending(jobId: string): Promise<boolean> {
 	const boss = active();
 	if (!boss) return false;
-	const jobs = await boss.findJobs(SUBAGENT_QUEUE, { key: jobId });
-	return jobs.some((job) => PENDING_STATES.has(String(job.state)));
+	try {
+		const jobs = await boss.findJobs(SUBAGENT_QUEUE, { key: jobId });
+		return Array.isArray(jobs) && jobs.some((job) => PENDING_STATES.has(String(job.state)));
+	} catch (error) {
+		if (active() !== boss) return false;
+		// Fail closed against duplicate execution: a transient lookup error must
+		// not make the stale-job sweep respawn a job the worker may still hold.
+		console.warn(`[pg-queue] liveness check for ${jobId} failed; assuming still pending:`, error);
+		return true;
+	}
 }
 
 export async function stopJobQueue(): Promise<void> {
 	const g = globalThis as typeof globalThis & QueueGlobal;
-	const boss = g.__lhPgQueue;
-	if (!boss) return;
-	g.__lhPgQueue = undefined;
-	await boss.stop({ graceful: true, timeout: 5_000 });
+	g.__lhPgQueueEpoch = (g.__lhPgQueueEpoch ?? 0) + 1;
+	if (g.__lhPgQueueStopping) {
+		await g.__lhPgQueueStopping;
+		if (!g.__lhPgQueue && !g.__lhPgQueueStarting) return;
+	}
+	const stopping = (async () => {
+		const pendingStart = g.__lhPgQueueStarting;
+		if (pendingStart) {
+			// Let any in-flight startJobQueue() observe the incremented epoch and clean up.
+			await pendingStart.catch(() => undefined);
+		}
+		const boss = g.__lhPgQueue;
+		if (!boss) return;
+		g.__lhPgQueue = undefined;
+		try {
+			await boss.stop({ graceful: true, timeout: 5_000 });
+		} catch (error) {
+			console.warn("[pg-queue] graceful stop failed; forcing close:", error);
+			await forceStopBoss(boss);
+		}
+	})();
+	g.__lhPgQueueStopping = stopping;
+	try {
+		await stopping;
+	} finally {
+		if (g.__lhPgQueueStopping === stopping) g.__lhPgQueueStopping = undefined;
+	}
 }
