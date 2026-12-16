@@ -154,7 +154,7 @@ export class PluginFrontendManager {
 				actionBusy: [...(life?.actionBusy ?? [])], settings: life?.settings, busy: this.pending.has(info.id),
 			};
 		}) };
-		for (const listener of [...this.listeners]) listener();
+		for (const listener of Array.from(this.listeners)) listener();
 	}
 	start() {
 		if (this.started || this.disposed) return;
@@ -212,7 +212,7 @@ export class PluginFrontendManager {
 		// callbacks and add those promises to this generation's task set.
 		const teardown = (async () => {
 			await life.activation;
-			while (life.tasks.size) await Promise.all([...life.tasks]);
+			while (life.tasks.size) await Promise.all(life.tasks);
 		})();
 		life.teardown = teardown;
 		this.teardowns.set(life.id, teardown);
@@ -243,7 +243,7 @@ export class PluginFrontendManager {
 	reconcile(infos: PluginInfo[]) {
 		if (this.disposed) return;
 		this.infos = infos;
-		for (const life of [...this.lives.values()]) {
+		for (const life of Array.from(this.lives.values())) {
 			const info = infos.find(item => item.id === life.id);
 			if (!info?.enabled || info.status !== "active" || !info.manifest?.main || info.revision !== life.revision) this.stop(life);
 		}
@@ -322,7 +322,7 @@ export class PluginFrontendManager {
 				if (!registered) return;
 				registered = false;
 				if (map.get(key) === registration) map.delete(key);
-				for (const off of [...mounts]) off();
+				for (const off of Array.from(mounts)) off();
 				this.publish();
 			};
 		};
@@ -354,8 +354,14 @@ export class PluginFrontendManager {
 				dispose,
 			};
 		}) as PluginFrontendContext["registerSettings"];
-		const thisManager = this;
 		let ui: import("@/src/core/plugin-ui").PluginUi | undefined;
+		const getUi = () => {
+			if (!ui) {
+				if (!this.host.createUi) throw new Error("Plugin UI host is unavailable");
+				ui = this.host.createUi({ signal: life.controller.signal, pluginId: life.id, onError: error => this.report(life, error) });
+			}
+			return ui;
+		};
 		const context: PluginFrontendContext = {
 			manifest, signal: life.controller.signal,
 			cleanup: cleanup => { this.addCleanup(life, cleanup); },
@@ -400,11 +406,7 @@ export class PluginFrontendManager {
 				};
 			},
 			get ui() {
-				if (!ui) {
-					if (!thisManager.host.createUi) throw new Error("Plugin UI host is unavailable");
-					ui = thisManager.host.createUi({ signal: life.controller.signal, pluginId: life.id, onError: error => thisManager.report(life, error) });
-				}
-				return ui;
+				return getUi();
 			},
 			registerCodeBlock: renderer => registerRenderer(life.codeBlocks, renderer, "language"),
 			registerToolRenderer: renderer => registerRenderer(life.toolRenderers, renderer, "toolName"),
@@ -516,7 +518,7 @@ export class PluginFrontendManager {
 		}
 	}
 	private deliver<T>(life: Lifecycle, listeners: Set<(event: T) => void>, event: T) {
-		for (const listener of [...listeners]) {
+		for (const listener of Array.from(listeners)) {
 			if (!this.current(life)) break;
 			try { void Promise.resolve(listener(event)).catch(error => this.report(life, error)); }
 			catch (error) { this.report(life, error); }
@@ -535,7 +537,7 @@ export class PluginFrontendManager {
 	resync() {
 		void this.reload();
 		for (const life of this.lives.values()) {
-			for (const listener of [...life.resyncs]) {
+			for (const listener of Array.from(life.resyncs)) {
 				if (!this.current(life)) break;
 				try { void Promise.resolve(listener()).catch(error => this.report(life, error)); }
 				catch (error) { this.report(life, error); }
@@ -658,9 +660,9 @@ export class PluginFrontendManager {
 		if (!this.disposed) {
 			this.disposed = true; this.requestGeneration++;
 			this.shortcutPages.clear();
-			for (const life of [...this.lives.values()]) this.stop(life);
+			for (const life of Array.from(this.lives.values())) this.stop(life);
 			this.listeners.clear();
 		}
-		return Promise.all([...this.teardowns.values()]).then(() => {});
+		return Promise.all(this.teardowns.values()).then(() => {});
 	}
 }

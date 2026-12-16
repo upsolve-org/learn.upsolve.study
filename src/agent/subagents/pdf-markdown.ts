@@ -50,6 +50,7 @@ const COMPAT = /[\uFB00-\uFB06\uFB50-\uFDFF\uFE70-\uFEFF]+/g;
 const MAX_HEADING_CHARS = 150;
 
 // Control bytes (NUL from emoji and stretchy math glyphs) carry no text; tab and newline are whitespace already.
+// oxlint-disable-next-line no-control-regex
 const CONTROL = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
 
 const clean = (s: string) => s.replace(COMPAT, (m) => m.normalize("NFKC")).replace(PRIVATE_USE, "").replace(CONTROL, "");
@@ -59,7 +60,7 @@ const mostlyLetters = (s: string) => (s.match(/\p{L}/gu) ?? []).length >= s.repl
 
 function toGlyph(item: TextContentItem): Glyph | null {
 	if (!("str" in item)) return null;
-	const [a, b, c, d, x, y] = item.transform.map(Number);
+	const [a, b, c, _d, x, y] = item.transform.map(Number);
 	return {
 		str: item.str,
 		rtl: item.dir === "rtl",

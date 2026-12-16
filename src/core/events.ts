@@ -133,7 +133,7 @@ function deliver(type: ServerEventType, payload: unknown, owner: string | undefi
 	const event = { type, ...((payload ?? {}) as object) } as ServerEvent;
 	// Snapshot: a listener that unsubscribes (or subscribes) mid-emit must
 	// not mutate the set under iteration.
-	for (const subscriber of [...listeners()]) {
+	for (const subscriber of Array.from(listeners())) {
 		if (subscriber.owner !== undefined) {
 			const sameOwner = owner === subscriber.owner;
 			// Boot/plugin availability can be announced before a tenant scope

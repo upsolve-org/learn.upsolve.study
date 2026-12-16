@@ -897,7 +897,7 @@ export function DictationBar({ dictation, disabled = false }: { dictation: Dicta
 	 *  the error — the surface is clean when the user returns. Any other
 	 *  error keeps the old behavior (click = retry, which clears). */
 	const keyless = error === DICTATION_KEYLESS;
-	const [levels, setLevels] = useState<number[]>(() => new Array(METER_CELLS).fill(0));
+	const [levels, setLevels] = useState<number[]>(() => Array.from({ length: METER_CELLS }, () => 0));
 	/** Adaptive cell count (owner round 2): derived from the meter's
 	 *  measured width — narrow rows show fewer bars instead of
 	 *  overflowing under neighbors. */
@@ -908,7 +908,7 @@ export function DictationBar({ dictation, disabled = false }: { dictation: Dicta
 	// rolling ring. Only THIS strip re-renders; the page never does.
 	useEffect(() => {
 		if (!active) return;
-		setLevels(new Array(METER_CELLS).fill(0));
+		setLevels(Array.from({ length: METER_CELLS }, () => 0));
 		const id = setInterval(() => {
 			setLevels((ring) => {
 				const next = ring.slice(1);

@@ -84,7 +84,7 @@ export function createNotifyHub() {
 				console.error(`[events] unparseable frame for ${name}:`, err);
 				return;
 			}
-			for (const cb of [...set]) {
+			for (const cb of Array.from(set)) {
 				try {
 					(cb as unknown as (data: unknown) => void)(payload);
 				} catch (err) {
@@ -93,7 +93,7 @@ export function createNotifyHub() {
 			}
 		},
 		fireOpen() {
-			for (const cb of [...resyncs]) {
+			for (const cb of Array.from(resyncs)) {
 				try {
 					cb();
 				} catch (err) {

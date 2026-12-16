@@ -5,6 +5,7 @@ const { randomUUID } = require("node:crypto");
 
 const PROVIDERS = ["github-copilot", "xai"];
 const failure = (code) => Object.assign(new Error(code), { code });
+// oxlint-disable-next-line no-control-regex
 const nonempty = (value) => typeof value === "string" && value.length > 0 && !/[\x00-\x20\x7f]/.test(value);
 function validateCredential(providerId, credential) {
 	if (!credential || credential.type !== "oauth" || !nonempty(credential.access) || !nonempty(credential.refresh) || !Number.isFinite(credential.expires) || credential.expires < 0) throw failure("storage");

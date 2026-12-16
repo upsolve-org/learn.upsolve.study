@@ -55,10 +55,8 @@
  */
 
 import type {
-	CoverageEntry,
 	GraphChain,
 	GraphNode,
-	SessionCheckpoint,
 } from "./contracts.ts";
 import type { GraphStore } from "./ports.ts";
 
@@ -281,10 +279,6 @@ export interface NodeDeletionStats {
 
 async function nodeLinesOf(graphStore: GraphStore, nodeId: string): Promise<GraphNode[]> {
 	return (await graphStore.readNodes()).filter((line) => line.id === nodeId);
-}
-
-async function chainLinesOf(graphStore: GraphStore, chainId: string): Promise<GraphChain[]> {
-	return (await graphStore.readChains()).filter((line) => line.id === chainId);
 }
 
 /**

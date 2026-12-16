@@ -52,7 +52,7 @@ const ARROW_RE = /-->|==>|-\.->/;
 // with a generic parse error. The muscle-protein post-mortem: underscores
 // failed HERE, the actionable message never fired, and the teacher spent
 // four attempts hunting punctuation the parser didn't care about.
-const ENDPOINT_RE = /^([^\s()\[\]]+)\s*(?:\[([^\[\]]*)\]|\(\s*"([^"]*)"\s*\)|\(([^()]*)\))?$/;
+const ENDPOINT_RE = /^([^\s()[\]]+)\s*(?:\[([^[\]]*)\]|\(\s*"([^"]*)"\s*\)|\(([^()]*)\))?$/;
 
 interface Endpoint {
 	id: string;

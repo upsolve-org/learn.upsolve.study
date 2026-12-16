@@ -22,7 +22,7 @@ export function parseSkillMap(language: string, source: string): SkillMapData | 
 		const row = line.trim();
 		if (!row || /^[-─━=]+$/.test(row)) continue;
 		const match = legacy
-			? /^(.+?)\s+\[[█▓▒░▏▎▍▌▋▊▉ #=.\-]+\]\s*([0-5])\s*\/\s*5\b(.*)$/.exec(row)
+			? /^(.+?)\s+\[[█▓▒░▏▎▍▌▋▊▉ #=.-]+\]\s*([0-5])\s*\/\s*5\b(.*)$/.exec(row)
 			: /^(.+?)\s+([0-5])\/5\b(.*)$/.exec(row);
 		if (!match) return null;
 		const focusMarker = /(?:<-|←|\*)?\s*current focus\b/i;

@@ -244,7 +244,7 @@ export function noteSteersDurable(chatId: string, persisted: readonly LhMessage[
 	for (const message of persisted) {
 		if (message.role === "custom") finalizeSteer(message);
 	}
-	for (const entry of [...(state().queues.get(key(chatId)) ?? [])]) {
+	for (const entry of Array.from(state().queues.get(key(chatId)) ?? [])) {
 		if (persisted.some((message) => message.id === entry.steer.id)) completeEntry(chatId, entry);
 	}
 }

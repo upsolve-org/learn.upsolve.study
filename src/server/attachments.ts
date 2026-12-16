@@ -52,6 +52,7 @@ export class AttachmentUploadError extends Error {
 
 /** Collapse a client filename to a single safe basename segment. */
 export function sanitizeAttachmentFilename(raw: string): string {
+	// oxlint-disable-next-line no-control-regex
 	const base = path.basename(raw.replace(/\\/g, "/")).replace(/[\u0000-\u001f\u007f-\u009f`]/g, "").trim();
 	const cleaned = base.replace(/[^A-Za-z0-9._ -]/g, "_").replace(/\s+/g, " ").trim();
 	if (!cleaned || cleaned === "." || cleaned === "..") return "attachment";

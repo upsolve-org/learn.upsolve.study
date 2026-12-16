@@ -120,7 +120,7 @@ function Tooltip({ children, open: openProp, defaultOpen, onOpenChange, delayDur
     onChange(next) {
       if (next) {
         provider.opened()
-        for (const observer of [...openObservers]) observer(identity)
+        for (const observer of Array.from(openObservers)) observer(identity)
       } else provider.closed()
       onOpenChange?.(next)
     },

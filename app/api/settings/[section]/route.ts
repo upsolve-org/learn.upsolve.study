@@ -117,7 +117,7 @@ async function PUTHandler(request: Request, ctx: { params: Promise<{ section: st
 			if (on && (!segments.has(path) || promptOverrides.readOverride(path) === null)) orphans.push(path);
 		}
 		if (orphans.length > 0) {
-			const prompts = { ...(agent.prompts ?? {}) };
+			const prompts = { ...agent.prompts };
 			for (const path of orphans) delete prompts[path];
 			agentHealed = { ...agent, prompts };
 			console.info(`[settings] healed orphaned prompt switch(es) to off: ${orphans.join(", ")}`);

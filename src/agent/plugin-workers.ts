@@ -88,7 +88,7 @@ export function createPluginWorkerService(deps: PluginWorkerServiceDeps): Plugin
 	let acceptanceError: Error | undefined;
 	const open = () => { if (acceptanceError) throw acceptanceError; if (disposed || deps.signal?.aborted) throw new Error("Plugin workers are disabled or disposed"); };
 	const snapshot = (t: Task): PluginTaskSnapshot => clone({ ...t.record, ...(t.partial ? { partial: t.partial } : {}) });
-	const wake = (t: Task) => { for (const listener of [...t.waiters]) listener(); };
+	const wake = (t: Task) => { for (const listener of Array.from(t.waiters)) listener(); };
 	const notify = (t: Task) => {
 		if (t.flush) clearTimeout(t.flush); t.flush = undefined;
 		wake(t);
@@ -105,7 +105,7 @@ export function createPluginWorkerService(deps: PluginWorkerServiceDeps): Plugin
 		queueMicrotask(() => {
 			t.notifying = false;
 			if (disposed) return;
-			for (const listener of [...t.listeners]) { try { listener(snapshot(t)); } catch { /* Views do not own execution. */ } }
+			for (const listener of Array.from(t.listeners)) { try { listener(snapshot(t)); } catch { /* Views do not own execution. */ } }
 		});
 	};
 	const commit = (t: Task, record: PluginTaskRecord) => {

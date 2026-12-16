@@ -204,10 +204,6 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
  *  no popping in either direction. */
 export function SidebarToggle() {
 	const { open, toggle } = useSidebar();
-	const { snapshot: pluginSnapshot } = usePlugins();
-	const flashcardsActionPlaced = pluginSnapshot.plugins.some(
-		(p) => p.info.id === "flashcards" && p.info.enabled && p.phase === "active",
-	);
 	return (
 		<span
 			className={cn(
