@@ -276,3 +276,45 @@ export function formatCompactNumber(value: number): string {
 	if (abs >= 1_000) return `${(value / 1_000).toFixed(1).replace(/\.0$/, "")}K`;
 	return value.toLocaleString("en-US");
 }
+
+const ADMIN_STATS_CSV_HEADER =
+	"email,status,sessions,total_tokens,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,last_active_utc";
+
+const CSV_FORMULA_PREFIX = /^[=+\-@\t\r]/;
+const CSV_NEEDS_QUOTING = /[",\r\n]/;
+
+function adminUserStatus(row: AdminUserStatsRow): "invited" | "active" | "inactive" {
+	if (row.userId === null && row.sessions === 0 && row.tokens.total === 0) return "invited";
+	if (row.sessions > 0 || row.tokens.total > 0) return "active";
+	return "inactive";
+}
+
+function escapeCsvCell(value: string | number): string {
+	const raw = typeof value === "number" ? (Number.isFinite(value) ? String(value) : "0") : value;
+	const neutralized = CSV_FORMULA_PREFIX.test(raw) ? `'${raw}` : raw;
+	if (CSV_NEEDS_QUOTING.test(neutralized)) {
+		return `"${neutralized.replaceAll('"', '""')}"`;
+	}
+	return neutralized;
+}
+
+export function formatAdminStatsCsv(users: readonly AdminUserStatsRow[]): string {
+	const lines = [ADMIN_STATS_CSV_HEADER];
+	for (const row of users) {
+		lines.push(
+			[
+				escapeCsvCell(row.email),
+				escapeCsvCell(adminUserStatus(row)),
+				escapeCsvCell(row.sessions),
+				escapeCsvCell(row.tokens.total),
+				escapeCsvCell(row.tokens.input),
+				escapeCsvCell(row.tokens.output),
+				escapeCsvCell(row.tokens.cacheRead),
+				escapeCsvCell(row.tokens.cacheWrite),
+				escapeCsvCell(row.tokens.reasoning),
+				escapeCsvCell(row.lastActiveAt ?? ""),
+			].join(","),
+		);
+	}
+	return lines.join("\r\n");
+}
