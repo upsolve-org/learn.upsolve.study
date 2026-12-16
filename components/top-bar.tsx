@@ -82,7 +82,7 @@ export function TopBar({
 		<header
 			ref={header}
 			onMouseDown={onMouseDown}
-			className={`${drag ? "lh-drag " : ""}${sidebarToggle ? "" : "lh-native-window-clearance "}lh-wco-gutter flex h-15 select-none items-center gap-3 border-b border-border bg-well px-3`}
+			className={`${drag ? "lh-drag " : ""}${sidebarToggle ? "" : "lh-native-window-clearance "}lh-wco-gutter flex h-15 w-full min-w-0 shrink-0 select-none items-center gap-2 border-b border-border bg-well px-2.5 sm:gap-3 sm:px-3 max-sm:[&>.sidebar-motion.-mr-3]:-mr-2 [&>:is(h1,[data-plugin-chrome-title]):not(input)]:min-w-0 [&>:is(h1,[data-plugin-chrome-title]):not(input)]:shrink [&>:is(h1,[data-plugin-chrome-title]):not(input)]:truncate max-sm:[&>:is(h1,[data-plugin-chrome-title])]:text-xl max-sm:[&>input[data-plugin-chrome-title]]:shrink max-sm:[&>[aria-hidden='true'].flex-1]:min-w-0 max-[420px]:[&>[data-testid='phase-chip']]:hidden`}
 		>
 			{sidebarToggle && <SidebarToggle />}
 			{children}

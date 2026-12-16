@@ -164,7 +164,7 @@ function SettingsDialog({
 		renderFrame={frame => <HostDialog open layerId={layerId} ownerId={null}
 			onClose={onClose} frame={frame} aria-label="Settings"
 			backdropProps={{
-				className: "fixed inset-0 z-50 flex items-center justify-center bg-background/80",
+				className: "fixed inset-0 z-50 flex items-center justify-center bg-background/80 p-2 sm:p-4",
 				"data-testid": "settings-backdrop",
 			}}>{frame.props.children}</HostDialog>} />;
 }
@@ -353,11 +353,11 @@ export function SettingsDialogBody({
 			aria-modal="true"
 			aria-label="Settings"
 			data-testid="settings-dialog"
-			className="settings-dialog-pop flex h-[620px] max-h-[85vh] w-[920px] max-w-[90vw] flex-col overflow-hidden rounded-none border border-border bg-card shadow-[var(--shadow-lift)]"
+			className="settings-dialog-pop flex h-[88dvh] max-h-[90dvh] w-[920px] max-w-[95vw] flex-col overflow-hidden rounded-none border border-border bg-card shadow-[var(--shadow-lift)] sm:h-[620px] sm:max-h-[85vh] sm:max-w-[90vw]"
 			onClick={(e) => e.stopPropagation()}
 		>
 			{/* Header — UPsolve dark well + condensed display title. */}
-			<header className="flex h-15 shrink-0 items-center gap-3 border-b border-border bg-well px-5">
+			<header className="flex h-14 shrink-0 items-center gap-3 border-b border-border bg-well px-4 sm:h-15 sm:px-5">
 				<h2 className="font-title text-2xl uppercase tracking-tight">Settings</h2>
 				<Hint
 						// Esc closes through the shared interaction owner.
@@ -369,7 +369,7 @@ export function SettingsDialogBody({
 					type="button"
 					aria-label="Close settings"
 					data-testid="settings-close"
-					className="ml-auto size-7 rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+					className="ml-auto size-8 rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground sm:size-7"
 					onClick={onClose}
 				>
 					<svg
@@ -385,36 +385,39 @@ export function SettingsDialogBody({
 					</Hint>
 			</header>
 
-			<div className="flex min-h-0 flex-1">
-				{/* Left nav — mono labels and theme-inherited decorative icons,
-					    active = bg-accent. */}
+			<div className="flex min-h-0 flex-1 flex-col sm:flex-row">
+				{/* Left nav on desktop (192px) / horizontal scrollable strip on mobile —
+				    mono labels and theme-inherited decorative icons, active = bg-accent. */}
 				<nav
 					aria-label="Settings sections"
 					data-testid="settings-nav"
-					className="flex min-h-0 w-48 shrink-0 flex-col gap-1 overflow-y-auto border-r border-border bg-well p-2"
+					className="flex min-h-0 w-48 shrink-0 flex-row items-center gap-1 overflow-x-auto overflow-y-auto border-b border-border bg-well p-2 max-sm:w-full max-sm:overflow-y-hidden sm:flex-col sm:items-stretch sm:overflow-x-hidden sm:border-b-0 sm:border-r"
 				>
 					{navSections.map((s, index) => (
 						<div key={s.id} className="shrink-0">
-							{index === SECTIONS.length && <hr className="my-2 border-border" />}
+							{index === SECTIONS.length && <hr className="my-2 hidden border-border sm:block" />}
 							<button
 								type="button"
 								data-testid={`settings-nav-${s.id}`}
 								aria-current={selected === s.id}
-								className={`flex w-full items-center gap-2 break-words rounded-none border-l-2 px-3 py-1.5 text-left font-ui text-xs uppercase tracking-[0.06em] transition-[background-color,border-color,color,padding-left] duration-150 ease-[var(--ease-arrival)] ${
+								className={`flex w-full items-center gap-2 whitespace-nowrap break-words rounded-none border-b-2 px-2.5 py-1.5 text-left font-ui text-xs uppercase tracking-[0.06em] transition-[background-color,border-color,color,padding-left] duration-150 ease-[var(--ease-arrival)] sm:whitespace-normal sm:border-b-0 sm:border-l-2 sm:px-3 ${
 									selected === s.id
-										? "border-l-[var(--lh-accent)] bg-success/12 text-foreground"
-										: "border-l-transparent text-muted-foreground hover:bg-accent/70 hover:pl-3.5 hover:text-foreground"
+										? "border-b-[var(--lh-accent)] bg-success/12 text-foreground sm:border-b-transparent sm:border-l-[var(--lh-accent)]"
+										: "border-b-transparent text-muted-foreground hover:bg-accent/70 hover:text-foreground sm:border-l-transparent sm:hover:pl-3.5"
 								}`}
 								onClick={() => setActive(s.id)}
 							>
 								{s.icon && <s.icon aria-hidden="true" focusable="false" className="size-3.5 shrink-0" />}
 								<span className="min-w-0">{s.label}</span>
 							</button>
-							{s.id === "plugins" && <hr className="my-2 border-border" />}
+							{s.id === "plugins" && <hr className="my-2 hidden border-border sm:block" />}
 						</div>
 					))}
 					{logoutAction && (
-						<form action={logoutAction} className="mt-auto shrink-0 border-t border-border pt-2">
+						<form
+							action={logoutAction}
+							className="ml-auto shrink-0 border-l border-border pl-2 sm:ml-0 sm:mt-auto sm:border-l-0 sm:border-t sm:pl-0 sm:pt-2"
+						>
 							<LogoutButton />
 						</form>
 					)}
@@ -428,7 +431,7 @@ export function SettingsDialogBody({
 				    nothing may shift when the lock engages. */}
 				<div
 					ref={contentRef}
-					className="min-w-0 flex-1 overflow-y-auto"
+					className="min-h-0 min-w-0 flex-1 overflow-y-auto"
 					data-testid="settings-content"
 				>
 					{error && !activePluginId && selected !== "plugins" && selected !== "core-plugins" && (
@@ -442,13 +445,13 @@ export function SettingsDialogBody({
 					)}
 					{selected === "plugins" || selected === "core-plugins" ? <PluginsSection origin={selected === "core-plugins" ? "core" : "community"} onOpenSettings={pluginId => setActive(`plugin:${pluginId}`)} />
 						: activePlugin ? <PluginSettingsPage key={`${activePlugin.info.id}/${activePlugin.info.revision}`} plugin={activePlugin} />
-							: activePluginId !== null ? <p role="status" className="px-6 py-5 text-xs text-muted-foreground">Loading plugins…</p>
+							: activePluginId !== null ? <p role="status" className="px-4 py-4 text-xs text-muted-foreground sm:px-6 sm:py-5">Loading plugins…</p>
 								: record === undefined ? (
-						<p className="px-6 py-5 text-xs text-muted-foreground/70">
+						<p className="px-4 py-4 text-xs text-muted-foreground/70 sm:px-6 sm:py-5">
 							Loading settings…
 						</p>
 					) : record === null ? (
-						<p className="px-6 py-5 text-xs text-muted-foreground/70">
+						<p className="px-4 py-4 text-xs text-muted-foreground/70 sm:px-6 sm:py-5">
 							Settings could not be loaded — refresh to retry.
 						</p>
 					) : (
@@ -528,8 +531,8 @@ export function SettingsDialogBody({
 function LogoutButton() {
 	const { pending } = useFormStatus();
 	return (
-		<button type="submit" disabled={pending} data-testid="settings-logout"
-			className="flex w-full items-center gap-2 rounded-none border-l-2 border-l-transparent px-3 py-1.5 text-left font-ui text-xs uppercase tracking-[0.06em] text-muted-foreground transition-colors hover:bg-accent/70 hover:text-foreground disabled:opacity-50">
+		<button type="submit" disabled={pending} aria-busy={pending || undefined} data-testid="settings-logout"
+			className="flex w-full items-center gap-2 whitespace-nowrap rounded-none border-b-2 border-b-transparent px-2.5 py-1.5 text-left font-ui text-xs uppercase tracking-[0.06em] text-muted-foreground transition-colors hover:bg-accent/70 hover:text-foreground disabled:opacity-50 sm:border-b-0 sm:border-l-2 sm:border-l-transparent sm:px-3">
 			<LogOutIcon aria-hidden="true" focusable="false" className="size-3.5 shrink-0" />
 			{pending ? "Logging out…" : "Log out"}
 		</button>
