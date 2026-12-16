@@ -4,14 +4,16 @@ import { normalizeContext } from "@earendil-works/pi-ai";
 import { processImage, type ProcessImageResult } from "../image-processing/index.ts";
 import { Type } from "typebox";
 import { resolveSourcePath } from "../tools/fs-shared.ts";
-import { resolveUploadPath } from "../tools/file-access.ts";
+import { guardSourcePath, hasUploadPathResolver, resolveUploadPath } from "../tools/file-access.ts";
+import { hostedMode } from "../../core/hosted.ts";
+import { currentOwnerId } from "../../core/owner-scope.ts";
 import { piEngineFor, type PiEngine, type ThinkingLevel } from "../models.ts";
 import { providerEventObserver, type ProviderEventObserver } from "../provider-events.ts";
 import { backgroundCaptureStream, createBackgroundCapture, type BackgroundCapture } from "../background-capture.ts";
 import { workerRequestStream } from "../worker-request-admission.ts";
 import type { PdfResult, PdfToolInput } from "../../core/contracts.ts";
 import { getHeadless, type HeadlessApi } from "./headless.ts";
-import { pdfExtract, pdfInfo, pdfProbe, pdfSearch } from "./pdf-ops.ts";
+import { MAX_PDF_FILE_BYTES, parsePageSpec, pdfExtract, pdfInfo, pdfSearch, probePdf } from "./pdf-ops.ts";
 
 /**
  * The pdf-reader sub-agent (sources v0, 2026-09): reads a learner-provided
@@ -126,10 +128,10 @@ export function createPdfTools(_pdfPath: string): Record<string, Tool> {
 }
 
 /** pdf_info's body (the loop's dispatch target): the triage readout. */
-async function pdfInfoText(pdfPath: string): Promise<string> {
+async function pdfInfoText(pdfPath: string, displayPath: string): Promise<string> {
 	const info = await pdfInfo(pdfPath);
 	const lines = [
-		`File: ${info.path}`,
+		`File: ${displayPath}`,
 		`Pages: ${info.page_count} (mean text length/page: ${info.mean_text_length})`,
 		...info.pages.map(
 			(p) =>
@@ -170,19 +172,51 @@ export async function runPdfReaderAgent(
 	opts: PdfReaderOptions = {},
 ): Promise<PdfResult> {
 	const maxIterations = opts.maxIterations ?? MAX_ITERATIONS;
+	const hosted = hostedMode();
 	let pdfPath = input.path;
-	let openError: string | null;
+	let displayPath = input.path;
+	let pageCount = 0;
+	let openError: string | null = null;
 	// Source denial is an ordinary upfront PDF failure, before parsing,
 	// rendering or any model request (including direct reader invocations).
 	try {
-		const uploaded = await resolveUploadPath(input.path);
-		pdfPath = uploaded ?? resolveSourcePath(input.path);
-		openError = await probeReadable(pdfPath);
+		if (typeof input.path !== "string" || !input.path.trim() || input.path.includes("\0")) {
+			throw new Error("Access denied: invalid PDF path.");
+		}
+		if (hosted) {
+			if (!currentOwnerId()) {
+				throw new Error("Access denied: hosted PDF access requires an active owner scope.");
+			}
+			const trimmed = input.path.trim();
+			const looksLikeUpload =
+				trimmed === "/uploads" || trimmed.startsWith("/uploads/") || trimmed.startsWith("\\uploads\\");
+			const uploaded = await resolveUploadPath(trimmed);
+			if (uploaded) {
+				pdfPath = guardSourcePath(uploaded);
+			} else if (looksLikeUpload && hasUploadPathResolver()) {
+				throw new Error("Access denied: uploaded PDF is unavailable, expired, or outside your uploads directory.");
+			} else {
+				pdfPath = resolveSourcePath(trimmed);
+			}
+		} else {
+			const uploaded = await resolveUploadPath(input.path);
+			pdfPath = uploaded ?? resolveSourcePath(input.path);
+			displayPath = pdfPath;
+		}
+		const probe = await probeReadable(pdfPath);
+		openError = probe.error;
+		pageCount = probe.pageCount;
 	} catch (err) {
 		openError = err instanceof Error ? err.message : String(err);
 	}
 	if (openError) {
-		return { path: pdfPath, question: input.question, brief: `PDF failed: ${openError}`, pagesRead: [], pagesConsulted: [] };
+		return {
+			path: hosted ? displayPath : pdfPath,
+			question: input.question,
+			brief: `PDF failed: ${openError}`,
+			pagesRead: [],
+			pagesConsulted: [],
+		};
 	}
 	const headless = opts.headless ?? getHeadless();
 	// No Chrome gate (Wave E, 2026-10-10): pdf_render is native now
@@ -199,7 +233,7 @@ export async function runPdfReaderAgent(
 	const capture = createBackgroundCapture({ role: "pdfReader", runId: sessionId, sourceId: opts.chatId });
 	const streamEngine = { ...engine, streamFn: backgroundCaptureStream(workerRequestStream(engine.streamFn), capture) };
 	const prompt = [
-		`PDF path: ${pdfPath}`,
+		`PDF path: ${hosted ? displayPath : pdfPath}`,
 		`Question (what the teacher needs from this document): ${input.question || "(no question — give a structural overview)"}`,
 		"",
 		"Read the document per your doctrine, then produce your final brief in the required format.",
@@ -254,7 +288,13 @@ export async function runPdfReaderAgent(
 					];
 					continue;
 				}
-				return { path: pdfPath, question: input.question, brief: finalText || "(no brief text)", pagesRead: [...read].sort((a, b) => a - b), pagesConsulted: [...consulted].sort((a, b) => a - b) };
+				return {
+					path: hosted ? displayPath : pdfPath,
+					question: input.question,
+					brief: finalText || "(no brief text)",
+					pagesRead: [...read].sort((a, b) => a - b),
+					pagesConsulted: [...consulted].sort((a, b) => a - b),
+				};
 			}
 
 			const toolResults: ToolResultMessage[] = [];
@@ -267,20 +307,31 @@ export async function runPdfReaderAgent(
 				try {
 					if (call.name === "pdf_info") {
 						opts.onActivity?.("pdf_info: triaging");
-						const r = await pdfInfoText(pdfPath);
+						const r = await pdfInfoText(pdfPath, hosted ? displayPath : pdfPath);
 						toolResults.push(toolText(call.id, call.name, String(r)));
 					} else if (call.name === "pdf_extract") {
-						const spec = String(args.pages ?? "all");
+						const spec = typeof args.pages === "string" ? args.pages : "all";
 						opts.onActivity?.(`pdf_extract: ${spec}`);
-						const r = await pdfExtractText(pdfPath, spec);
-						toolResults.push(toolText(call.id, call.name, String(r)));
-						for (const p of specNumbers(spec, Infinity)) {
-							consulted.add(p);
-							read.add(p);
+						const selected = parsePageSpec(spec, pageCount);
+						if (selected.length === 0) {
+							toolResults.push(
+								toolText(
+									call.id,
+									call.name,
+									`ERROR: invalid or out-of-range page spec "${spec}" (document has ${pageCount} page(s))`,
+								),
+							);
+						} else {
+							const r = await pdfExtractText(pdfPath, spec);
+							toolResults.push(toolText(call.id, call.name, String(r)));
+							for (const p of selected) {
+								consulted.add(p);
+								read.add(p);
+							}
 						}
 					} else if (call.name === "pdf_search") {
-						const query = String(args.query ?? "");
-						const contextLines = numOr(args.context_lines, 3);
+						const query = typeof args.query === "string" ? args.query : "";
+						const contextLines = Math.max(0, Math.min(8, Math.floor(numOr(args.context_lines, 3))));
 						const literal = Boolean(args.literal);
 						opts.onActivity?.(`pdf_search: "${query}"`);
 						// Direct call (not the tool's execute): the loop needs the hits'
@@ -296,9 +347,29 @@ export async function runPdfReaderAgent(
 									(hits.length > cap.length ? `\n\n[${hits.length - cap.length} more hits — narrow the query.]` : "");
 						toolResults.push(toolText(call.id, call.name, body));
 					} else if (call.name === "pdf_render") {
-						const spec = String(args.pages ?? "1");
-						const dpi = numOr(args.dpi, 150);
-						const wanted = specNumbers(spec, RENDER_BATCH_CAP);
+						const spec = typeof args.pages === "string" ? args.pages : "1";
+						const rawDpi = args.dpi;
+						if (
+							rawDpi !== undefined &&
+							(typeof rawDpi !== "number" || !Number.isFinite(rawDpi) || rawDpi < 72 || rawDpi > 300)
+						) {
+							toolResults.push(
+								toolText(call.id, call.name, "ERROR: dpi must be a finite number between 72 and 300"),
+							);
+							continue;
+						}
+						const dpi = rawDpi === undefined ? 150 : Math.round(rawDpi);
+						const wanted = parsePageSpec(spec, pageCount).slice(0, RENDER_BATCH_CAP);
+						if (wanted.length === 0) {
+							toolResults.push(
+								toolText(
+									call.id,
+									call.name,
+									`ERROR: invalid or out-of-range page spec "${spec}" (document has ${pageCount} page(s))`,
+								),
+							);
+							continue;
+						}
 						opts.onActivity?.(`pdf_render: ${spec} @${dpi}dpi`);
 						const pages = await headless.renderPdfPages(pdfPath, wanted, { dpi });
 						const processed: { page: number; image: ProcessImageResult }[] = [];
@@ -360,14 +431,20 @@ export async function runPdfReaderAgent(
 	} catch (err) {
 		captureError = err;
 		const msg = err instanceof Error ? err.message : String(err);
-		return { path: pdfPath, question: input.question, brief: `PDF failed: the reader crashed — ${msg}`, pagesRead: [...read].sort((a, b) => a - b), pagesConsulted: [...consulted].sort((a, b) => a - b) };
+		return {
+			path: hosted ? displayPath : pdfPath,
+			question: input.question,
+			brief: `PDF failed: the reader crashed — ${msg}`,
+			pagesRead: [...read].sort((a, b) => a - b),
+			pagesConsulted: [...consulted].sort((a, b) => a - b),
+		};
 	} finally {
 		capture?.finish(captureError);
 	}
 
 	// Iteration limit: deliver whatever was honestly consulted (never invention).
 	return {
-		path: pdfPath,
+		path: hosted ? displayPath : pdfPath,
 		question: input.question,
 		brief: finalText || `PDF failed: iteration limit (${maxIterations}) reached without a brief.`,
 		pagesRead: [...read].sort((a, b) => a - b),
@@ -377,44 +454,28 @@ export async function runPdfReaderAgent(
 
 // ─── small helpers ───────────────────────────────────────────────────────────
 
-/** Parse a page spec into concrete page numbers, capped. */
-function specNumbers(spec: string, cap: number): number[] {
-	// total = Infinity: bounds come from the document at execution time; the
-	// cap alone protects the batch.
-	const parts = spec.trim().toLowerCase() === "all" ? [`${cap}`] : spec.split(",");
-	const out = new Set<number>();
-	for (const part of parts) {
-		const p = part.trim();
-		if (!p) continue;
-		if (p.includes("-")) {
-			const [s, e] = p.split("-", 2) as [string, string];
-			const start = Math.max(1, parseInt(s, 10) || 1);
-			const end = Math.min(parseInt(e, 10) || start, start + cap - 1);
-			for (let pg = start; pg <= end && out.size < cap; pg++) out.add(pg);
-		} else {
-			const pg = parseInt(p, 10);
-			if (Number.isFinite(pg) && pg >= 1 && out.size < cap) out.add(pg);
-		}
-	}
-	return [...out].sort((a, b) => a - b);
-}
-
 function numOr(v: unknown, dflt: number): number {
 	return typeof v === "number" && Number.isFinite(v) ? v : dflt;
 }
 
 /** Cheap upfront readability probe — real parsing happens inside the tools. */
-async function probeReadable(pdfPath: string): Promise<string | null> {
+async function probeReadable(pdfPath: string): Promise<{ error: string | null; pageCount: number }> {
 	try {
 		const fs = await import("node:fs/promises");
 		const stat = await fs.stat(pdfPath);
-		if (!stat.isFile()) return "not a regular file";
-		if (stat.size === 0) return "file is empty";
-		// parse probe: pdfProbe throws pdfjs's precise error for garbage files
-		await pdfProbe(pdfPath);
-		return null;
+		if (!stat.isFile()) return { error: "not a regular file", pageCount: 0 };
+		if (stat.size === 0) return { error: "file is empty", pageCount: 0 };
+		if (stat.size > MAX_PDF_FILE_BYTES) {
+			return {
+				error: `PDF file exceeds the ${Math.round(MAX_PDF_FILE_BYTES / (1024 * 1024))} MB size limit`,
+				pageCount: 0,
+			};
+		}
+		// parse probe: probePdf enforces size/header/page-count ceilings and throws pdfjs's precise error for garbage files
+		const { pageCount } = await probePdf(pdfPath);
+		return { error: null, pageCount };
 	} catch (err) {
-		return err instanceof Error ? err.message : String(err);
+		return { error: err instanceof Error ? err.message : String(err), pageCount: 0 };
 	}
 }
 
