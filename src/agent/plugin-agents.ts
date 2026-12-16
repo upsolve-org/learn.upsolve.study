@@ -25,6 +25,7 @@ function identifier(id: string, label: string): void {
 	if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw new Error(`Invalid ${label}`);
 }
 function callIdentifier(id: string): void {
+	// oxlint-disable-next-line no-control-regex
 	if (typeof id !== "string" || !id.length || id.length > 512 || /[\x00-\x1f]/.test(id)) throw new Error("Invalid tool call id");
 }
 
@@ -86,7 +87,7 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 		queueMicrotask(() => {
 			s.notifyQueued = false;
 			if (disposed) return;
-			for (const listener of [...s.listeners]) {
+			for (const listener of Array.from(s.listeners)) {
 				try { listener(snapshot(s)); } catch { /* Views cannot fail a managed run. */ }
 			}
 			try { deps.onChange?.(); } catch { /* Notification is not persistence. */ }

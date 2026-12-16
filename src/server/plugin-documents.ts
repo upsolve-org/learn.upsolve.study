@@ -8,6 +8,7 @@ export const MAX_DOCUMENT_FILE_BYTES = 25 * 1024 * 1024;
 export const MAX_DOCUMENT_MARKDOWN_BYTES = 2 * 1024 * 1024;
 export const MAX_DOCUMENT_PDF_PAGES = 1000;
 const PDF_MAGIC = [0x25, 0x50, 0x44, 0x46, 0x2d];
+// oxlint-disable-next-line no-control-regex
 const CONTROL = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/;
 
 /** Pure upload conversion only: no learning, provider, or storage services.

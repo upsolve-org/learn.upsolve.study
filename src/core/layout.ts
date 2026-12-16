@@ -32,7 +32,7 @@ import {
 	type SimulationLinkDatum,
 	type SimulationNodeDatum,
 } from "d3-force";
-import type { GraphEdge, GraphNode, Position } from "./contracts.ts";
+import type { GraphNode, Position } from "./contracts.ts";
 import { seededRandom } from "./question-core.ts";
 
 /** A node the d3 simulation mutates (x/y/vx/vy; fx/fy = pinned). */
@@ -148,7 +148,7 @@ export function inferenceDepths(
 		if (a == null || b == null || a === b) continue;
 		preds[b]!.add(a);
 	}
-	const depth = new Array<number>(compCount).fill(0);
+	const depth = Array.from({ length: compCount }, () => 0);
 	for (let c = compCount - 1; c >= 0; c--) {
 		let d = 0;
 		for (const p of preds[c]!) d = Math.max(d, depth[p]! + 1);

@@ -7,7 +7,6 @@ import {
 	validateChatSettings,
 	ownerScoped,
 } from "@/src/server";
-import type { ChatSettings } from "@/src/core";
 
 /**
  * The per-chat model control (model-control wave): replace-whole settings —

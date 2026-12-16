@@ -43,7 +43,6 @@ import {
 	type CompactionDetails,
 	type ChatRecord,
 	type LhMessage,
-	type LhMarkerMessage,
 } from "../core/index.ts";
 import { emit } from "../core/events.ts";
 import { currentOwnerId } from "../core/owner-scope.ts";

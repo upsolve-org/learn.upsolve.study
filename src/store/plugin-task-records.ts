@@ -108,6 +108,9 @@ function createSyncPluginTaskRecordStore(directory: string): SyncTaskStore {
 		directoryExists();
 		const temp = path.join(root, `.${record.id}.${randomUUID()}.tmp`);
 		let descriptor: number | undefined;
+		let failed = false;
+		let cleanupError: unknown;
+		let hasCleanupError = false;
 		try {
 			descriptor = fs.openSync(temp, "wx", 0o600);
 			fs.writeFileSync(descriptor, data, "utf8"); fs.fsyncSync(descriptor); fs.closeSync(descriptor); descriptor = undefined;
@@ -115,10 +118,19 @@ function createSyncPluginTaskRecordStore(directory: string): SyncTaskStore {
 			if (process.platform !== "win32") {
 				const dir = fs.openSync(root, "r"); try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
 			}
+		} catch (error) {
+			failed = true;
+			throw error;
 		} finally {
 			if (descriptor !== undefined) fs.closeSync(descriptor);
-			try { fs.unlinkSync(temp); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+			try { fs.unlinkSync(temp); } catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT" && !failed) {
+					cleanupError = error;
+					hasCleanupError = true;
+				}
+			}
 		}
+		if (hasCleanupError) throw cleanupError;
 	};
 	return { get, list, save };
 }

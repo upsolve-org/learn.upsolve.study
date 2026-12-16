@@ -27,7 +27,7 @@ export function createTranscriptDelivery() {
 		},
 		async finish(finish: () => Promise<void>, send: () => void | Promise<void>) {
 			await finish();
-			while (pending.size) await Promise.all([...pending]);
+			while (pending.size) await Promise.all(pending);
 			if (failure) { const error = failure.error; failure = null; throw error; }
 			await send();
 		},

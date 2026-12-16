@@ -190,7 +190,7 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 		};
 		runs.set(key, run);
 		const broadcast = (event: SideStreamEvent) => {
-			for (const listener of [...run.listeners]) { try { listener(event); } catch { /* detached view */ } }
+			for (const listener of Array.from(run.listeners)) { try { listener(event); } catch { /* detached view */ } }
 		};
 		announce(chatId);
 		run.settled = (async () => {

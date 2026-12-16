@@ -352,7 +352,7 @@ export function parseAlertMarker(children: ReactNode): ParsedAlert | null {
  *  hugs its text (width: fit-content, capped at the column) instead of
  *  stretching full-width into empty space. */
 export function MarkdownBlockquote(props: ComponentProps<"blockquote"> & ExtraProps) {
-	const { children, node, ...rest } = props;
+	const { children, node: _node, ...rest } = props;
 	const alert = parseAlertMarker(children);
 	if (!alert) {
 		// Plain quote — Streamdown's own styling, restored by hand: overriding
@@ -389,7 +389,7 @@ export function MarkdownBlockquote(props: ComponentProps<"blockquote"> & ExtraPr
  *  serializes the REAL DOM table (the library's own extractor → Markdown). */
 export function MarkdownTable(props: ComponentProps<"table"> & ExtraProps) {
 	const displayOnly = useContext(MarkdownDisplayOnlyContext);
-	const { children, node, ...rest } = props;
+	const { children, node: _node, ...rest } = props;
 	const ref = useRef<HTMLTableElement>(null);
 	return (
 		<div className="group/md relative my-4" data-testid="md-table">
@@ -430,7 +430,7 @@ export function MarkdownTable(props: ComponentProps<"table"> & ExtraProps) {
  *  Every other span passes through untouched. */
 export function MathDisplay(props: ComponentProps<"span"> & ExtraProps) {
 	const displayOnly = useContext(MarkdownDisplayOnlyContext);
-	const { children, className, node, ...rest } = props;
+	const { children, className, node: _node, ...rest } = props;
 	const ref = useRef<HTMLSpanElement>(null);
 	if (!className?.includes("katex-display")) {
 		return (
@@ -471,7 +471,7 @@ export function MathDisplay(props: ComponentProps<"span"> & ExtraProps) {
  *  emphasis AND lets the designed token rule apply unmodified — color
  *  --lh-ink-strong, weight 700 (beating the old 600 utility). */
 export function MarkdownStrong(props: ComponentProps<"strong"> & ExtraProps) {
-	const { children, className, node, ...rest } = props;
+	const { children, className, node: _node, ...rest } = props;
 	return (
 		<strong data-streamdown="strong" className={className} {...rest}>
 			{children}

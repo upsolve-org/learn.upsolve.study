@@ -212,6 +212,8 @@ export function createPdfConverter(loadTask: PdfTaskLoader = loadBytes) {
 		let opened: Awaited<ReturnType<typeof openBytes>> | undefined;
 		let result: PdfConversion | undefined;
 		let failure: unknown;
+		let destroyFailure: unknown;
+		let hasDestroyFailure = false;
 		try {
 			opened = await openBytes(data, signal, loadTask);
 			signal?.throwIfAborted();
@@ -224,9 +226,13 @@ export function createPdfConverter(loadTask: PdfTaskLoader = loadBytes) {
 			try {
 				await opened?.task.destroy();
 			} catch (error) {
-				if (!signal?.aborted && !isAbortError(failure)) throw error;
+				if (!signal?.aborted && !isAbortError(failure)) {
+					destroyFailure = error;
+					hasDestroyFailure = true;
+				}
 			}
 		}
+		if (hasDestroyFailure) throw destroyFailure;
 		// Also observe aborts arriving during final teardown. Never disguise
 		// cancellation as a corrupt PDF, even when destroy rejects on abort.
 		signal?.throwIfAborted();

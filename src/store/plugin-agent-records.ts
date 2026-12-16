@@ -62,17 +62,29 @@ export function createPluginAgentRecordStore(directory: string): PluginAgentReco
 			validate(JSON.parse(body), record.id);
 			const temporary = path.join(root, `.${record.id}.${randomUUID()}.tmp`);
 			let fd: number | undefined;
+			let failed = false;
+			let cleanupError: unknown;
+			let hasCleanupError = false;
 			try {
 				fd = fs.openSync(temporary, "wx", 0o600);
 				fs.writeFileSync(fd, body, "utf8");
 				fs.fsyncSync(fd);
 				fs.closeSync(fd); fd = undefined;
 				fs.renameSync(temporary, file);
+			} catch (error) {
+				failed = true;
+				throw error;
 			} finally {
 				if (fd !== undefined) fs.closeSync(fd);
 				try { fs.unlinkSync(temporary); }
-				catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+				catch (error) {
+					if ((error as NodeJS.ErrnoException).code !== "ENOENT" && !failed) {
+						cleanupError = error;
+						hasCleanupError = true;
+					}
+				}
 			}
+			if (hasCleanupError) throw cleanupError;
 		},
 	};
 }

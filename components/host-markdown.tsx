@@ -9,7 +9,7 @@ import { cn } from "@/lib/utils";
 /** Streamdown's default image adds a download button independently of its
  * controls setting. Keep its image styling and passive error fallback here,
  * without changing the image component used by ordinary transcripts. */
-function StaticMarkdownImage({ className, src, alt, node, onLoad, onError, ...props }: ComponentProps<"img"> & ExtraProps) {
+function StaticMarkdownImage({ className, src, alt, node: _node, onLoad, onError, ...props }: ComponentProps<"img"> & ExtraProps) {
 	const image = useRef<HTMLImageElement>(null);
 	const [failed, setFailed] = useState(false);
 	useEffect(() => {
