@@ -1,9 +1,10 @@
 /**
  * POST /api/attachments — owner-scoped web file uploads for the chat composer.
  * Accepts multipart form data (field "files"), caps each file at 15 MiB and
- * the total request at 25 MiB, stores files per-owner with 7-day retention,
- * and returns virtual `/uploads/<uuid>/<name>` paths (+ inline text for small
- * text/Markdown files).
+ * the total request at 25 MiB, stores files per-owner permanently by default
+ * (with optional ATTACHMENT_TTL_DAYS expiry and RustFS/S3 backup when
+ * configured), and returns virtual `/uploads/<uuid>/<name>` paths (+ inline
+ * text for small text/Markdown files).
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -11,6 +12,7 @@ import {
 	AttachmentUploadError,
 	MAX_ATTACHMENT_BYTES,
 	MAX_ATTACHMENT_REQUEST_BYTES,
+	deleteUploadedBlob,
 	ownerScoped,
 	resolveUploadedAttachmentPath,
 	sanitizeAttachmentFilename,
@@ -31,8 +33,9 @@ async function cleanupSavedAttachments(saved: readonly SavedAttachment[]): Promi
 			try {
 				const resolved = await resolveUploadedAttachmentPath(item.virtualPath);
 				if (resolved) {
-					await fs.rm(path.dirname(resolved), { recursive: true, force: true });
+					await fs.rm(/* turbopackIgnore: true */ path.dirname(resolved), { recursive: true, force: true });
 				}
+				await deleteUploadedBlob(item.id).catch(() => undefined);
 			} catch {
 				// Best-effort cleanup per saved entry.
 			}

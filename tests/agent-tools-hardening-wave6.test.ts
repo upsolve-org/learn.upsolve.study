@@ -364,8 +364,8 @@ describe("Hosted mode jail integrity and path non-disclosure", () => {
 					return true;
 				});
 
-				// Expired upload (> 7 days) is refused by read and loadLearnerImage when resolver is wired
-				setUploadPathResolver((raw) => resolveUploadedAttachmentPath(raw, now + ATTACHMENT_TTL_MS + 60_000));
+				// Opt-in expired upload (> 7 days with explicit TTL) is refused by read and loadLearnerImage when resolver is wired
+				setUploadPathResolver((raw) => resolveUploadedAttachmentPath(raw, now + ATTACHMENT_TTL_MS + 60_000, ATTACHMENT_TTL_MS));
 				await assert.rejects(readTool.execute!("exp-r", { path: savedNoteA.virtualPath }), /Access denied/);
 				await assert.rejects(loadLearnerImage(imgVirtualA), /Access denied/);
 			});

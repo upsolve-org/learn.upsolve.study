@@ -4,7 +4,8 @@
  *     within the owning tenant's directory.
  *   - Returns inlineText for small text/Markdown files (<= 64 KiB).
  *   - Enforces the 15 MiB per-file size limit and rejects unsupported binaries.
- *   - Automatically expires and deletes attachments older than 7 days.
+ *   - Retains attachments permanently by default and supports opt-in
+ *     ATTACHMENT_TTL_DAYS / explicit TTL expiration.
  */
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
@@ -75,27 +76,42 @@ describe("web composer attachments", () => {
 		);
 	});
 
-	it("expires and deletes attachments older than 7 days", async () => {
-		const now = Date.now();
-		const pdf = new File(["%PDF-1.7\n"], "old.pdf", { type: "application/pdf" });
-		const saved = await runAsOwner(OWNER_A, () => saveUploadedAttachment(pdf, now));
-		const resolvedNow = await runAsOwner(OWNER_A, () => resolveUploadedAttachmentPath(saved.virtualPath, now));
-		assert.ok(resolvedNow && fs.existsSync(resolvedNow));
+	it("retains attachments permanently by default and expires them only when TTL is opted in", async () => {
+		const prevTtlDays = process.env.ATTACHMENT_TTL_DAYS;
+		delete process.env.ATTACHMENT_TTL_DAYS;
+		try {
+			const now = Date.now();
+			const pdf = new File(["%PDF-1.7\n"], "old.pdf", { type: "application/pdf" });
+			const saved = await runAsOwner(OWNER_A, () => saveUploadedAttachment(pdf, now));
+			const resolvedNow = await runAsOwner(OWNER_A, () => resolveUploadedAttachmentPath(saved.virtualPath, now));
+			assert.ok(resolvedNow && fs.existsSync(resolvedNow));
 
-		// 8 days later: resolveUploadedAttachmentPath rejects and removes it.
-		const eightDaysLater = now + ATTACHMENT_TTL_MS + 24 * 60 * 60 * 1000;
-		const resolvedLater = await runAsOwner(OWNER_A, () => resolveUploadedAttachmentPath(saved.virtualPath, eightDaysLater));
-		assert.equal(resolvedLater, null);
-		assert.equal(fs.existsSync(resolvedNow), false);
+			// Default retention: 8 days (and 30 days) later, attachment stays readable and is NOT deleted.
+			const eightDaysLater = now + ATTACHMENT_TTL_MS + 24 * 60 * 60 * 1000;
+			const resolvedDefault = await runAsOwner(OWNER_A, () => resolveUploadedAttachmentPath(saved.virtualPath, eightDaysLater));
+			assert.equal(resolvedDefault, resolvedNow);
+			assert.equal(fs.existsSync(resolvedNow), true);
+			assert.equal(await runAsOwner(OWNER_A, () => purgeExpiredAttachments(eightDaysLater)), 0);
+			assert.equal(fs.existsSync(resolvedNow), true);
 
-		// Also verify purgeExpiredAttachments sweeps old upload directories.
-		const pdf2 = new File(["%PDF-1.7\n"], "sweep.pdf", { type: "application/pdf" });
-		const saved2 = await runAsOwner(OWNER_A, () => saveUploadedAttachment(pdf2, now));
-		const resolved2 = await runAsOwner(OWNER_A, () => resolveUploadedAttachmentPath(saved2.virtualPath, now));
-		assert.ok(resolved2 && fs.existsSync(resolved2));
-		const removed = await runAsOwner(OWNER_A, () => purgeExpiredAttachments(eightDaysLater));
-		assert.ok(removed >= 1);
-		assert.equal(fs.existsSync(resolved2), false);
+			// Opt-in via ATTACHMENT_TTL_DAYS=7: resolveUploadedAttachmentPath rejects and removes it.
+			process.env.ATTACHMENT_TTL_DAYS = "7";
+			const resolvedLater = await runAsOwner(OWNER_A, () => resolveUploadedAttachmentPath(saved.virtualPath, eightDaysLater));
+			assert.equal(resolvedLater, null);
+			assert.equal(fs.existsSync(resolvedNow), false);
+
+			// Also verify purgeExpiredAttachments sweeps old upload directories when TTL is opted in.
+			const pdf2 = new File(["%PDF-1.7\n"], "sweep.pdf", { type: "application/pdf" });
+			const saved2 = await runAsOwner(OWNER_A, () => saveUploadedAttachment(pdf2, now));
+			const resolved2 = await runAsOwner(OWNER_A, () => resolveUploadedAttachmentPath(saved2.virtualPath, now));
+			assert.ok(resolved2 && fs.existsSync(resolved2));
+			const removed = await runAsOwner(OWNER_A, () => purgeExpiredAttachments(eightDaysLater));
+			assert.ok(removed >= 1);
+			assert.equal(fs.existsSync(resolved2), false);
+		} finally {
+			if (prevTtlDays === undefined) delete process.env.ATTACHMENT_TTL_DAYS;
+			else process.env.ATTACHMENT_TTL_DAYS = prevTtlDays;
+		}
 	});
 
 	it("POST /api/attachments handles multipart uploads and returns attachments", async () => {
