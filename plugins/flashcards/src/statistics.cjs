@@ -17,16 +17,22 @@ function statistics(state, live, now) {
   const dueDays = new Map(due.slice(1).map(row => [row.day, row]));
   const activityDays = new Map(activity.map(row => [row.day, row]));
   for (const p of Object.values(state.propositions)) {
-    if ((p.origin !== 'file' && p.origin !== 'manual' && !live.has(p.id)) || !p.cues.some(c => !c.deleted)) continue;
+    if (!p || typeof p !== 'object' || !Array.isArray(p.cues) || (p.origin !== 'file' && p.origin !== 'manual' && !live.has(p.id)) || !p.cues.some(c => c && !c.deleted)) continue;
     const schedule = p.schedule;
-    states[names[schedule.state]]++;
+    const stateName = schedule && Number.isInteger(schedule.state) ? names[schedule.state] : undefined;
+    if (!stateName) continue;
+    states[stateName]++;
     if (schedule.state === 0) continue;
-    const day = schedule.state === 2 && schedule.dueDay ? schedule.dueDay : studyDay(schedule.due, dayStart);
+    const day = schedule.state === 2 && typeof schedule.dueDay === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(schedule.dueDay)
+      ? schedule.dueDay
+      : (Number.isFinite(schedule.due) && Number.isFinite(new Date(schedule.due).getTime()) ? studyDay(schedule.due, dayStart) : null);
+    if (!day) continue;
     const bucket = day < today ? due[0] : dueDays.get(day);
     if (bucket) bucket.count++;
   }
   // Past activity is evidence of actual reviews, even if its cards are now archived/deleted.
   for (const review of state.reviews) {
+    if (!review || !Number.isFinite(review.at) || !Number.isFinite(new Date(review.at).getTime())) continue;
     const bucket = activityDays.get(studyDay(review.at, dayStart));
     if (bucket) bucket.count++;
   }

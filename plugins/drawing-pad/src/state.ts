@@ -1,6 +1,6 @@
 import { DEFAULT_DARK_INK_COLOR, DEFAULT_IMAGE_SCALE } from "./settings.ts";
 import type { Reference } from "./reference.ts";
-import { inkSignature, visibleStrokes, type Stroke, type Tool } from "./strokes.ts";
+import { inkSignature, validateStrokeHistory, visibleStrokes, type Stroke, type Tool } from "./strokes.ts";
 
 export interface Draft {
   id: number;
@@ -97,6 +97,7 @@ export class Sheets {
   }
   update(state: SessionSheet, strokes: Stroke[]): void {
     if (!state.draft) return;
+    validateStrokeHistory(strokes);
     state.draft = { ...state.draft, revision: state.draft.revision + 1, strokes, hasInk: visibleStrokes(strokes).length > 0 };
     this.publish();
   }

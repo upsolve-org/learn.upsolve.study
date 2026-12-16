@@ -15,10 +15,12 @@ function svgElement(tag, attributes = {}, text) {
   return node;
 }
 function dateLabels(day) {
-  const parts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day || '');
-  if (!parts) return { weekday: '', date: day || '', full: day || '' };
+  const raw = typeof day === 'string' ? day : '';
+  const parts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+  if (!parts) return { weekday: '', date: raw, full: raw };
   // Day keys are civil dates, not UTC timestamps. Local noon also avoids DST gaps.
   const date = new Date(Number(parts[1]), Number(parts[2]) - 1, Number(parts[3]), 12);
+  if (Number.isNaN(date.getTime())) return { weekday: '', date: raw, full: raw };
   return {
     weekday: date.toLocaleDateString(undefined, { weekday: 'short' }),
     date: date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }),

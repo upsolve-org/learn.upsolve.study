@@ -49,11 +49,12 @@ function ordinal(now, startHour) {
 }
 
 function reviewDue(now, days, dayStart) {
+  if (!Number.isFinite(days)) throw new RangeError('Expected a finite interval');
   const date = new Date(dayBounds(now, dayStart).start);
   date.setDate(date.getDate() + days);
   // Restore the requested rollover even if the starting date crossed a DST gap.
   date.setHours(dayStart, 0, 0, 0);
-  return +date;
+  return timestamp(+date);
 }
 
 function settingsFor(settings) {
@@ -150,19 +151,29 @@ function applySteps(next, previous, rating, now, settings) {
 function rate(schedule, rating, now = Date.now(), settings = {}) {
   timestamp(now);
   if (!Number.isInteger(rating) || rating < 1 || rating > 4) throw new RangeError('rating must be 1–4');
-  if (!schedule || !Number.isInteger(schedule.state) || schedule.state < 0 || schedule.state > 3) {
+  if (!schedule || typeof schedule !== 'object' || !Number.isInteger(schedule.state) || schedule.state < 0 || schedule.state > 3) {
     throw new RangeError('Invalid schedule state');
+  }
+  const reps = schedule.reps ?? 0;
+  const lapses = schedule.lapses ?? 0;
+  const learningStepsCount = schedule.learning_steps ?? 0;
+  if (!Number.isSafeInteger(reps) || reps < 0 || !Number.isSafeInteger(lapses) || lapses < 0 || !Number.isSafeInteger(learningStepsCount) || learningStepsCount < 0) {
+    throw new RangeError('Invalid schedule counters');
+  }
+  if (schedule.last_review != null) timestamp(schedule.last_review);
+  if (schedule.state !== 0 && (!Number.isFinite(schedule.stability) || schedule.stability <= 0 || !Number.isFinite(schedule.difficulty) || schedule.difficulty < 1 || schedule.difficulty > 10)) {
+    throw new RangeError('Invalid schedule stability or difficulty');
   }
   const options = settingsFor(settings);
   const steps = schedule.state === 2 || schedule.state === 3
     ? options.relearningSteps : options.learningSteps;
-  if (steps.length && schedule.learning_steps >= steps.length) {
+  if (steps.length && learningStepsCount >= steps.length) {
     // Settings edits take effect when graded, never by moving an outstanding due.
     schedule = { ...schedule, learning_steps: steps.length - 1 };
   }
   const elapsed = schedule.state === 0 || schedule.last_review == null ? 0 :
     Math.max(0, ordinal(now, options.dayStart) - ordinal(schedule.last_review, options.dayStart));
-  const next = { ...schedule, elapsed_days: elapsed, reps: schedule.reps + 1, last_review: now };
+  const next = { ...schedule, elapsed_days: elapsed, reps: reps + 1, lapses, learning_steps: schedule.learning_steps ?? 0, last_review: now };
   if (schedule.state === 0) {
     next.stability = Math.max(W[rating - 1], 0.1);
     next.difficulty = clamp(initDifficulty(rating), 1, 10);
@@ -207,11 +218,12 @@ function chooseCue(cues, random = Math.random) {
 }
 
 function isDue(schedule, now = Date.now(), startHour = 4) {
+  if (!schedule || typeof schedule !== 'object') return false;
   const today = studyDay(now, startHour);
   // Logical review dates survive timezone and rollover-setting changes. Older
   // schedules without dueDay retain their original epoch cutoff until graded.
-  if (schedule.state === 2 && schedule.dueDay) return today >= schedule.dueDay;
-  return schedule.due <= now;
+  if (schedule.state === 2 && typeof schedule.dueDay === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(schedule.dueDay)) return today >= schedule.dueDay;
+  return Number.isFinite(schedule.due) && schedule.due <= now;
 }
 
 module.exports = { createSchedule, rate, preview, chooseCue, studyDay, dayBounds, isDue };

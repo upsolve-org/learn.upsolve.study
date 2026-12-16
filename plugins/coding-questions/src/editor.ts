@@ -9,7 +9,7 @@ import { isReady, normalizeLineEndings, type CodingPayload, type CodingQuestionP
 import { supportsSyntaxDiagnostics, syntaxDiagnosticsExtension } from "./diagnostics.ts";
 
 export function findLanguage(name: string): LanguageDescription | null {
-  return LanguageDescription.matchLanguageName(languages, name.trim(), false);
+  return typeof name === "string" ? LanguageDescription.matchLanguageName(languages, name.trim(), false) : null;
 }
 
 function codeFromAnswer(answer: PluginQuestionAnswerState): string {
@@ -168,7 +168,9 @@ export function mountAnswered(container: HTMLElement, props: {
   readonly signal: AbortSignal;
   readonly answer: string;
 }): () => void {
-  const editor = createCodeView(container, props.input.payload.language, props.answer, false);
+  const language = typeof props.input?.payload?.language === "string" ? props.input.payload.language : "";
+  const answer = typeof props.answer === "string" ? props.answer : "";
+  const editor = createCodeView(container, language, answer, false);
   const dispose = () => {
     props.signal.removeEventListener("abort", dispose);
     editor.dispose();

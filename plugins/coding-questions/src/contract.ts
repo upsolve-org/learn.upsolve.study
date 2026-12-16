@@ -81,13 +81,30 @@ export const problemDefinition = {
   submissionSchema: definition.answerSchema,
 } satisfies PluginProblemTypeDefinition;
 
+const MAX_PROGRAM_LENGTH = 1024;
+const MAX_ARGS = 256;
+const MAX_ARG_BYTES = 32 * 1024;
+const MAX_TEST_CODE_BYTES = 8 * 1024 * 1024;
+const utf8Encoder = new TextEncoder();
+
+function withinUtf8Limit(value: string, limit: number): boolean {
+  if (value.length > limit) return false;
+  if (value.length * 3 <= limit) return true;
+  return utf8Encoder.encode(value).byteLength <= limit;
+}
+
 /** Narrow the public plain-schema payload without relying on a TypeBox-only static brand. */
 export function readTests(payload: unknown): CodingTests {
   if (payload === null || typeof payload !== "object" || Array.isArray(payload)) throw new Error("Coding question payload is unavailable.");
   const tests = (payload as Record<string, unknown>).tests;
   if (tests === null || typeof tests !== "object" || Array.isArray(tests)) throw new Error("Coding question test recipe is unavailable.");
   const recipe = tests as Record<string, unknown>;
-  if (typeof recipe.program !== "string" || !/\S/.test(recipe.program) || !Array.isArray(recipe.args) || !recipe.args.every(arg => typeof arg === "string") || typeof recipe.code !== "string" || !/\S/.test(recipe.code)) throw new Error("Coding question test recipe is invalid.");
+  if (
+    typeof recipe.program !== "string" || !/\S/.test(recipe.program) || recipe.program.includes("\0") || recipe.program.length > MAX_PROGRAM_LENGTH ||
+    !Array.isArray(recipe.args) || recipe.args.length > MAX_ARGS ||
+    !recipe.args.every(arg => typeof arg === "string" && !arg.includes("\0") && withinUtf8Limit(arg, MAX_ARG_BYTES)) ||
+    typeof recipe.code !== "string" || !/\S/.test(recipe.code) || !withinUtf8Limit(recipe.code, MAX_TEST_CODE_BYTES)
+  ) throw new Error("Coding question test recipe is invalid.");
   return { program: recipe.program, args: recipe.args, code: recipe.code };
 }
 

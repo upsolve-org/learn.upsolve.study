@@ -31,13 +31,13 @@ export function activate(ctx: PluginFrontendContext): () => void {
         finally { try { codeCleanup?.(); } finally { try { resultCleanup?.(); } finally { solutionCleanup?.(); } } }
       };
       try {
-        questionCleanup = mountSavedQuestion(container, ctx.ui, props.input.question, props.signal);
+        questionCleanup = mountSavedQuestion(container, ctx.ui, typeof props.input?.question === "string" ? props.input.question : "", props.signal);
         if (props.signal.aborted) return dispose;
         codeCleanup = mountAnswered(container, props);
         if (props.grading !== undefined) {
           resultCleanup = mountRecordedTests(props.footerContainer ?? container, ctx, props.grading, props.signal, props.headerContainer);
         }
-        solutionCleanup = mountModelSolution(props.footerContainer ?? container, ctx.ui, props.input.payload.modelSolution, props.signal);
+        solutionCleanup = mountModelSolution(props.footerContainer ?? container, ctx.ui, props.input?.payload?.modelSolution, props.signal);
         return dispose;
       } catch (error) { dispose(); throw error; }
     },

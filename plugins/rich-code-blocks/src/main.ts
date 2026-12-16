@@ -52,8 +52,9 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
     registration?.dispose(); rendering.dispose();
   };
   ctx.cleanup(dispose);
+  const pluginId = ctx.manifest?.id ?? "rich-code-blocks";
   subscriptions.push(ctx.onNotification(event => {
-    if (event.topic === "settings-changed") apply(event.data);
+    if ((!event.pluginId || event.pluginId === pluginId) && event.topic === "settings-changed") apply(event.data);
   }));
   subscriptions.push(ctx.onResync(() => {
     void refresh().catch(error => { if (!disposed) console.error("Rich code blocks settings resync failed; retaining the last accepted settings.", error); });

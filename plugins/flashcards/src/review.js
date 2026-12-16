@@ -18,6 +18,7 @@ const el = (tag, className, text) => {
   return node;
 };
 const interval = ms => {
+  if (!Number.isFinite(ms) || ms <= 0) return "1s";
   if (ms < 60000) return `${Math.max(1, Math.round(ms / 1000))}s`;
   if (ms < 3600000) return `${Math.round(ms / 60000)}m`;
   if (ms < 86400000) return `${Math.round(ms / 3600000)}h`;
@@ -145,8 +146,9 @@ export function createReviewController({ ctx, signal, button, markdown, onRated 
           if (pending.aborted) return;
           const cs = reset();
           if (!result.ticket) {
-            footer.append(el("p", "fc-review-meta", result.nextDue ? `No cards ready. Next due ${new Date(result.nextDue).toLocaleString()}.` : "No cards due in this selection."));
-            if (result.nextDue) {
+            const hasDue = typeof result.nextDue === "number" && Number.isFinite(result.nextDue);
+            footer.append(el("p", "fc-review-meta", hasDue ? `No cards ready. Next due ${new Date(result.nextDue).toLocaleString()}.` : "No cards due in this selection."));
+            if (hasDue) {
               const arm = () => {
                 if (cs.aborted) return;
                 const delay = result.nextDue - Date.now();
@@ -201,7 +203,7 @@ export function createReviewController({ ctx, signal, button, markdown, onRated 
                 try { void Promise.resolve(onRated?.()).catch(() => {}); } catch { /* A refresh cannot undo an accepted grade. */ }
                 if (!cs.aborted) await nextReview();
               };
-              ratings.forEach((label, index) => ratingButtons.push(control(actions, `${label} · ${interval(result.intervals[index + 1])}`, () => rateAction?.(index + 1), cs, String(index + 1), ratingOptions(label))));
+              ratings.forEach((label, index) => ratingButtons.push(control(actions, `${label} · ${interval(result.intervals?.[index + 1])}`, () => rateAction?.(index + 1), cs, String(index + 1), ratingOptions(label))));
             } catch (cause) { failed(cause); }
             finally {
               revealBusy = false;

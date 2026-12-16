@@ -3,12 +3,13 @@ import { definition, instructions, practiceInstructions, problemDefinition, read
 import { runTests } from "./runner.ts";
 
 export function activate(ctx: PluginBackendContext): () => void {
+  const dataDirectoryFor = () => ctx.ownerDirectory?.(ctx.manifest?.id ?? "coding-questions") ?? ctx.dataDirectory;
   const unregisterQuestion = ctx.registerQuestionType({
     ...definition,
     gradeAnswer(context) {
       if (typeof context.answer !== "string") throw new Error("Coding answers must be strings.");
       return runTests({
-        dataDirectory: ctx.dataDirectory,
+        dataDirectory: dataDirectoryFor(),
         questionId: context.questionId,
         answer: context.answer,
         tests: readTests(context.input.payload),
@@ -21,7 +22,7 @@ export function activate(ctx: PluginBackendContext): () => void {
     processSubmission(context) {
       if (typeof context.submission !== "string") throw new Error("Coding submissions must be strings.");
       return runTests({
-        dataDirectory: ctx.dataDirectory,
+        dataDirectory: dataDirectoryFor(),
         questionId: context.problemId,
         answer: context.submission,
         tests: readTests(context.input.payload),

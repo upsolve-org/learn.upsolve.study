@@ -252,6 +252,9 @@ export function activate(ctx) {
     fileButton = button(toolbar, 'Generate from file…', () => fileInput.click(), signal, { disabled: !canConvertFiles, title: canConvertFiles ? undefined : 'Update LearnHarness to generate flashcards from files.' });
     toolbar.append(fileInput);
     const deckPanel = el('section', 'fc-deck-panel'), deckToolbar = el('div', 'fc-deck-toolbar');
+    const loadRetrySlot = el('div', 'fc-actions');
+    let loadRetryButton = null;
+    const clearLoadRetry = () => { loadRetryButton?.dispose(); loadRetryButton = null; loadRetrySlot.replaceChildren(); };
     deckPanel.setAttribute('aria-label', 'Decks');
     const searchLabel = el('label', 'fc-search'), search = el('input', 'fc-input');
     search.type = 'search'; search.placeholder = 'Search decks, propositions, and cues'; search.setAttribute('aria-label', 'Search flashcards'); searchLabel.append(search);
@@ -280,7 +283,7 @@ export function activate(ctx) {
     button(deckToolbar, 'Create deck', () => editDeck(null, signal), signal);
     deckPanel.append(deckToolbar, selectionActions, treeSlot);
     const dashboardSlot = el('div', 'fc-dashboard-slot');
-    root.append(toolbar, fileStatus, error, batchArea, deckPanel, dashboardSlot); container.append(root);
+    root.append(toolbar, fileStatus, error, loadRetrySlot, batchArea, deckPanel, dashboardSlot); container.append(root);
     const dashboard = mountDashboard({ container: dashboardSlot, signal });
     tree = mountLibraryTree({ ctx, container: treeSlot, signal, button,
       onReview: scope => review.open(scope), onPreview: (p, cue, archive) => previewCue(p, cue, archive, signal),
@@ -296,7 +299,7 @@ export function activate(ctx) {
       search.value = ''; tree.update(snapshot, ''); tree.revealDeck(id, propositionId);
     };
     const revealCreatedCard = (created, preferredDeckId) => {
-      if (signal.aborted) return;
+      if (signal.aborted || !snapshot) return;
       const p = snapshot.propositions.find(p => p.id === created.propositionId);
       if (!p) return;
       revealDeck(p.memberships.includes(preferredDeckId) ? preferredDeckId : p.memberships[0], p.id);
@@ -344,22 +347,29 @@ export function activate(ctx) {
     }
     search.addEventListener('input', () => { if (snapshot) tree.update(snapshot, search.value); }, { signal });
     observe((state, loadError) => {
-      if (signal.aborted) return; if (loadError) { showError(loadError); return; }
+      if (signal.aborted) return;
+      if (loadError) {
+        showError(loadError);
+        if (!snapshot && !loadRetryButton) loadRetryButton = button(loadRetrySlot, 'Retry', () => { error.textContent = ''; return refresh(); }, signal);
+        return;
+      }
+      clearLoadRetry();
       if (state.cleanupError) { cleanupMessage = state.cleanupError; showError(cleanupMessage); }
       else if (cleanupMessage && error.textContent === cleanupMessage) { error.textContent = ''; cleanupMessage = null; }
       updateGenerationButtons(); renderBatch(state.batch); tree.update(state, search.value);
       hasPracticeCards = state.propositions.some(p => !p.archived && p.cues.some(c => !c.deleted)); updateSelection();
       dashboard.update(state.statistics);
     }, signal);
-    return () => { view.abort(); review.dispose(); tree.dispose(); dashboard.dispose(); root.remove(); };
+    return () => { clearLoadRetry(); view.abort(); review.dispose(); tree.dispose(); dashboard.dispose(); root.remove(); };
   }
 
   function mountSettings(container, hostSignal) {
     const scope = lifetime(hostSignal, ctx.signal), signal = scope.signal;
-    const root = el('div', 'fc-root fc-settings'), error = el('p', 'fc-error'), fields = el('div'), modelArea = el('div', 'fc-model-settings');
-    error.setAttribute('role', 'alert'); root.append(fields, modelArea, error); container.append(root);
-    let initialized = false, rows, followRows, modelPicker, thinkingPicker, modelPickers, modelRow, thinkingRow, catalog = null;
+    const root = el('div', 'fc-root fc-settings'), error = el('p', 'fc-error'), retrySlot = el('div', 'fc-actions'), fields = el('div'), modelArea = el('div', 'fc-model-settings');
+    error.setAttribute('role', 'alert'); root.append(fields, modelArea, error, retrySlot); container.append(root);
+    let initialized = false, rows, followRows, modelPicker, thinkingPicker, modelPickers, modelRow, thinkingRow, catalog = null, retryButton = null;
     let overrideDraft = false, modelBusy = false;
+    const clearRetry = () => { retryButton?.dispose(); retryButton = null; retrySlot.replaceChildren(); };
     const followingCheap = settings => !overrideDraft && !settings.modelOverride && settings.thinkingOverride == null;
     const showError = cause => { if (!signal.aborted) error.textContent = message(cause); };
     const save = async patch => {
@@ -377,10 +387,10 @@ export function activate(ctx) {
       ];
     };
     const changeModels = async patch => {
-      if (modelBusy || signal.aborted) return;
+      if (modelBusy || signal.aborted || !snapshot) return;
       modelBusy = true; updateModels(snapshot.settings);
       try { await save(patch); if (!signal.aborted) overrideDraft = false; }
-      finally { modelBusy = false; if (!signal.aborted) updateModels(snapshot.settings); }
+      finally { modelBusy = false; if (!signal.aborted && snapshot) updateModels(snapshot.settings); }
     };
     const followCheapRow = settings => ({ key: 'followCheapSlot', label: 'Model', description: 'Follow cheap slot', type: 'toggle', value: followingCheap(settings), disabled: modelBusy,
       onChange: async follow => {
@@ -400,7 +410,13 @@ export function activate(ctx) {
       thinkingPicker?.update({ model, value: settings.thinkingOverride ?? (settings.modelOverride ? undefined : catalog?.slots?.cheap?.thinkingLevel), disabled: following || modelBusy || !model });
     };
     observe((state, loadError) => {
-      if (signal.aborted) return; if (loadError) { showError(loadError); return; }
+      if (signal.aborted) return;
+      if (loadError) {
+        showError(loadError);
+        if (!initialized && !retryButton) retryButton = button(retrySlot, 'Retry', () => { error.textContent = ''; return refresh(); }, signal);
+        return;
+      }
+      clearRetry();
       if (!initialized) {
         initialized = true; rows = widget(ctx.ui.mountSettingsRows(fields, { rows: settingsRows(state.settings) }, { signal }), signal);
         const followSlot = el('div', 'fc-follow-cheap-row');
@@ -413,10 +429,10 @@ export function activate(ctx) {
         modelPicker = widget(ctx.ui.mountModelPicker(modelSlot, { value: state.settings.modelOverride || undefined, onChange: async value => { try { await changeModels({ modelOverride: value, thinkingOverride: null }); } catch { /* Keep error visible. */ } } }, { signal }), signal);
         thinkingPicker = widget(ctx.ui.mountThinkingPicker(thinkingSlot, { model: state.settings.modelOverride || undefined, value: state.settings.thinkingOverride ?? undefined, onChange: async value => { try { await changeModels({ thinkingOverride: value }); } catch { /* Keep error visible. */ } } }, { signal }), signal);
         updateModels(state.settings);
-        void ctx.call('get-catalog').then(value => { if (!signal.aborted) { catalog = value; updateModels(snapshot.settings); } }).catch(showError);
+        void ctx.call('get-catalog').then(value => { if (!signal.aborted && snapshot) { catalog = value; updateModels(snapshot.settings); } }).catch(showError);
       } else { rows.update({ rows: settingsRows(state.settings) }); updateModels(state.settings); }
     }, signal);
-    return () => { scope.abort(); root.remove(); };
+    return () => { clearRetry(); scope.abort(); root.remove(); };
   }
   registrations.push(ctx.registerView({ id: 'library', name: 'Flashcards', mount: mountLibrary }));
   registrations.push(ctx.registerAction({ id: 'open', name: 'Flashcards', icon: flashcardsIcon, run: () => ctx.app.openView('library') }));
