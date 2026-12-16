@@ -66,6 +66,12 @@ export function createNotesImportQueue(post: (files: readonly File[]) => Promise
 	return {
 		getSnapshot: () => snapshot,
 		subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
+		clearFeedback() {
+			if (failures.size === 0 && notices.size === 0) return;
+			failures.clear();
+			notices.clear();
+			publish(false);
+		},
 		append(files: readonly File[]) {
 			if (files.length === 0) return;
 			if (!snapshot.importing) { failures.clear(); notices.clear(); sequence = 0; }

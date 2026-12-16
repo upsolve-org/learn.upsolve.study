@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type ChangeEvent } from "react";
-import { WaypointsIcon } from "lucide-react";
+import { WaypointsIcon, XIcon } from "lucide-react";
 import { Hint } from "@/components/ui/hint";
 import { IMPORT_ACCEPT } from "@/lib/notes-import-limits.ts";
 import { useInteractionLayer, useInteractionLayers } from "@/components/interaction-layers";
@@ -64,10 +64,21 @@ export async function postNotesImport(files: readonly File[]): Promise<NotesImpo
 	return parseNotesImportResults(body, files);
 }
 
+export interface NotesImportState {
+	errors: string[];
+	notices: string[];
+	importing: boolean;
+	onImportFiles: (files: FileList | null) => void;
+	clearFeedback: () => void;
+}
+
 // Client module singleton: shared by both home views and successive selections.
 // SSR never appends Files, and uses the immutable empty server snapshot.
 const pageImportQueue = createNotesImportQueue(postNotesImport);
-export function useNotesImport(callbacks: { onStart?: () => void; onFinish?: () => void } = {}) {
+export function clearNotesImportFeedback(): void {
+	pageImportQueue.clearFeedback();
+}
+export function useNotesImport(callbacks: { onStart?: () => void; onFinish?: () => void } = {}): NotesImportState {
 	const snapshot = useSyncExternalStore(pageImportQueue.subscribe, pageImportQueue.getSnapshot, () => EMPTY_IMPORT_QUEUE);
 	const latest = useRef(callbacks);
 	latest.current = callbacks;
@@ -78,7 +89,7 @@ export function useNotesImport(callbacks: { onStart?: () => void; onFinish?: () 
 			latest.current.onFinish?.();
 		}
 	}, [snapshot.completion]);
-	return {
+	const state = {
 		errors: snapshot.errors, notices: snapshot.notices, importing: snapshot.importing,
 		onImportFiles: (files: FileList | null) => {
 			if (!files || files.length === 0) return;
@@ -86,6 +97,8 @@ export function useNotesImport(callbacks: { onStart?: () => void; onFinish?: () 
 			pageImportQueue.append(Array.from(files));
 		},
 	};
+	Object.defineProperty(state, "clearFeedback", { value: clearNotesImportFeedback, enumerable: false, configurable: true });
+	return state as NotesImportState;
 }
 
 /** PR198's shared Files / Folder native picker. Unlike the donor, it remains
@@ -110,7 +123,7 @@ export function NotesImportControl({ importing, onImportFiles }: { importing: bo
 			onBlur={(event) => { if (interactions.isElementEligible(panelRef.current) && !event.currentTarget.contains(event.relatedTarget)) setOpen(false); }}>
 			<input ref={filesRef} type="file" multiple accept={IMPORT_ACCEPT} className="hidden" onChange={onChange} />
 			<input ref={folderRef} type="file" {...{ webkitdirectory: "" }} className="hidden" onChange={onChange} />
-			<Hint label="Extract files into the graph" side="bottom">
+			<Hint label="Extract PDF, Markdown, or plain text into the graph" side="bottom">
 				<button type="button" onClick={() => setOpen(!open)} aria-expanded={open} aria-haspopup="menu" data-testid="import-notes"
 					className="flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs text-muted-foreground transition-colors hover:bg-accent">
 					<WaypointsIcon className="size-3" />{importing ? "Extracting…" : "Extract files…"}
@@ -121,6 +134,7 @@ export function NotesImportControl({ importing, onImportFiles }: { importing: bo
 					<div role="none"><p id={hintId} className="px-2 py-1.5 text-xs leading-relaxed text-muted-foreground">For lessons, attach material to a session instead.</p></div>
 					{choices.map(([label, input]) => <button key={label} type="button" role="menuitem" className="block w-full rounded px-2 py-1 text-left text-xs hover:bg-accent"
 						onClick={() => { setOpen(false); input.current?.click(); }}>{label}</button>)}
+					<div role="none" className="mt-0.5 border-t px-2 py-1 text-[11px] leading-snug text-muted-foreground/80">Accepts PDF, Markdown, or plain text.</div>
 				</div>
 			)}
 		</div>
@@ -132,4 +146,36 @@ export function NotesImportErrors({ errors }: { errors: readonly string[] }) {
 }
 export function NotesImportNotices({ notices }: { notices: readonly string[] }) {
 	return <>{notices.map((notice, i) => <p key={i} role="status" className="max-w-full whitespace-pre-wrap break-words text-xs text-muted-foreground">{notice}</p>)}</>;
+}
+export function NotesImportFeedback({
+	errors,
+	notices,
+	onClear,
+}: {
+	errors: readonly string[];
+	notices: readonly string[];
+	onClear: () => void;
+}) {
+	if (errors.length === 0 && notices.length === 0) return null;
+	return (
+		<div
+			data-testid="notes-import-feedback"
+			className="flex max-w-md items-start gap-2 rounded-xl border bg-card/90 px-3 py-2 shadow-lg backdrop-blur"
+		>
+			<div className="flex min-w-0 flex-1 flex-col gap-1">
+				<NotesImportErrors errors={errors} />
+				<NotesImportNotices notices={notices} />
+			</div>
+			<button
+				type="button"
+				onClick={onClear}
+				data-testid="clear-import-feedback"
+				aria-label="Clear import messages"
+				className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+			>
+				<span>Clear</span>
+				<XIcon className="size-3" aria-hidden />
+			</button>
+		</div>
+	);
 }
