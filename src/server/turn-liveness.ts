@@ -23,7 +23,7 @@
 
 import { emit } from "../core/events.ts";
 import { currentOwnerId } from "../core/owner-scope.ts";
-import { clearTurnFailure } from "./turn-runs.ts";
+import { clearTurnFailure, evictTurnRunByKey } from "./turn-runs.ts";
 
 interface TurnOwner {
 	token: object;
@@ -33,6 +33,7 @@ interface TurnOwner {
 interface LhGlobal {
 	__lhTurnRegistry?: Map<string, number>;
 	__lhTurnOwners?: Map<string, TurnOwner>;
+	__lhEvictExpiredTurn?: (chatId: string) => void;
 }
 
 /**
@@ -64,6 +65,32 @@ function inFlight(): Map<string, number> {
 	return registry();
 }
 
+function installExpiryHook(): void {
+	const g = globalThis as typeof globalThis & LhGlobal;
+	g.__lhEvictExpiredTurn = (chatId: string) => {
+		isTurnRunning(chatId);
+	};
+}
+
+/** Lazily reclaim TTL-expired turns and orphaned owner tokens across all
+ *  sessions so abandoned crashed turns never leak handles or map entries. */
+function sweepExpiredTurns(now = Date.now()): void {
+	const flight = inFlight();
+	const ownerMap = owners();
+	for (const [entryKey, since] of Array.from(flight.entries())) {
+		if (!ownerMap.get(entryKey)?.preparing && now - since > MAX_TURN_MS) {
+			flight.delete(entryKey);
+			ownerMap.delete(entryKey);
+			evictTurnRunByKey(entryKey);
+		}
+	}
+	for (const entryKey of Array.from(ownerMap.keys())) {
+		if (!flight.has(entryKey)) ownerMap.delete(entryKey);
+	}
+}
+
+installExpiryHook();
+
 /**
  * Mark a turn as starting. Returns false if one is already running for the
  * chat — the caller rejects the request (only one turn may own a chat).
@@ -74,11 +101,15 @@ function inFlight(): Map<string, number> {
  * the existing TTL behavior and need not pass an owner.
  */
 export function beginTurn(chatId: string, preparationOwner?: object): boolean {
+	installExpiryHook();
+	const now = Date.now();
+	sweepExpiredTurns(now);
 	if (isTurnRunning(chatId)) return false;
+	const k = key(chatId);
 	clearTurnFailure(chatId);
-	if (preparationOwner) owners().set(key(chatId), { token: preparationOwner, preparing: true });
-	else owners().delete(key(chatId));
-	inFlight().set(key(chatId), Date.now());
+	if (preparationOwner) owners().set(k, { token: preparationOwner, preparing: true });
+	else owners().delete(k);
+	inFlight().set(k, now);
 	emit("turn-started", { chatId });
 	return true;
 }
@@ -93,9 +124,10 @@ export function beginTurn(chatId: string, preparationOwner?: object): boolean {
  * unconditional end API for ordinary turns.
  */
 export function endTurn(chatId: string, owner?: object): void {
-	if (owner && owners().get(key(chatId))?.token !== owner) return;
-	owners().delete(key(chatId));
-	if (inFlight().delete(key(chatId))) emit("turn-settled", { chatId });
+	const k = key(chatId);
+	if (owner && owners().get(k)?.token !== owner) return;
+	owners().delete(k);
+	if (inFlight().delete(k)) emit("turn-settled", { chatId });
 }
 
 /** Private ownership fence for preparation and its handed-off teacher. */
@@ -107,8 +139,11 @@ export function isTurnOwner(chatId: string, owner: object): boolean {
  * ending/restarting the turn or emitting another lifecycle event. */
 export function handoffTurn(chatId: string, owner: object): boolean {
 	if (!isTurnOwner(chatId, owner)) return false;
-	owners().get(key(chatId))!.preparing = false;
-	inFlight().set(key(chatId), Date.now());
+	const k = key(chatId);
+	const entry = owners().get(k);
+	if (!entry || entry.token !== owner) return false;
+	entry.preparing = false;
+	inFlight().set(k, Date.now());
 	return true;
 }
 
@@ -118,11 +153,16 @@ export function handoffTurn(chatId: string, owner: object): boolean {
  * from a read, and emitting from a read is a side-effect smell. Silence
  * here is a choice, not an oversight. */
 export function isTurnRunning(chatId: string): boolean {
-	const since = inFlight().get(key(chatId));
-	if (since === undefined) return false;
-	if (!owners().get(key(chatId))?.preparing && Date.now() - since > MAX_TURN_MS) {
-		inFlight().delete(key(chatId));
-		owners().delete(key(chatId));
+	const k = key(chatId);
+	const since = inFlight().get(k);
+	if (since === undefined) {
+		owners().delete(k);
+		return false;
+	}
+	if (!owners().get(k)?.preparing && Date.now() - since > MAX_TURN_MS) {
+		inFlight().delete(k);
+		owners().delete(k);
+		evictTurnRunByKey(k);
 		return false;
 	}
 	return true;

@@ -41,7 +41,11 @@ function key(chatId: string): string {
 interface LhTurnRunsGlobal {
 	__lhTurnRuns?: Map<string, PiTurnHandle>;
 	__lhTurnFailures?: Map<string, string>;
+	/** Installed by turn-liveness.ts so direct reads/aborts evict TTL-expired handles without import cycles. */
+	__lhEvictExpiredTurn?: (chatId: string) => void;
 }
+
+const MAX_TURN_FAILURES = 2_000;
 
 function runs(): Map<string, PiTurnHandle> {
 	const g = globalThis as typeof globalThis & LhTurnRunsGlobal;
@@ -49,14 +53,27 @@ function runs(): Map<string, PiTurnHandle> {
 }
 
 /** One small, transient notice per failed session. Never stores messages.
- * Cleared on the next accepted begin, session deletion, or process exit. */
+ * Cleared on the next accepted begin, session deletion, or process exit;
+ * bounded with LRU eviction so abandoned failed sessions cannot leak RAM. */
 function failures(): Map<string, string> {
 	const g = globalThis as typeof globalThis & LhTurnRunsGlobal;
 	return (g.__lhTurnFailures ??= new Map<string, string>());
 }
 
+function evictExpired(chatId: string): void {
+	(globalThis as typeof globalThis & LhTurnRunsGlobal).__lhEvictExpiredTurn?.(chatId);
+}
+
 export function rememberTurnFailure(chatId: string, errorText: string): void {
-	failures().set(key(chatId), errorText);
+	const map = failures();
+	const k = key(chatId);
+	map.delete(k);
+	map.set(k, errorText);
+	while (map.size > MAX_TURN_FAILURES) {
+		const oldest = map.keys().next().value;
+		if (oldest === undefined) break;
+		map.delete(oldest);
+	}
 }
 
 export function turnFailure(chatId: string): string | undefined {
@@ -76,13 +93,21 @@ export function registerTurn(chatId: string, handle: PiTurnHandle): void {
 /** Unregister at settle — LAST (after endTurn). Preparation passes its
  * stable outer handle as a fence; ordinary callers retain the default. */
 export function unregisterTurn(chatId: string, ownerHandle?: PiTurnHandle): void {
-	if (ownerHandle && runs().get(key(chatId)) !== ownerHandle) return;
-	runs().delete(key(chatId));
+	const k = key(chatId);
+	if (ownerHandle && runs().get(k) !== ownerHandle) return;
+	runs().delete(k);
+}
+
+/** Internal: evict a stale handle by its precomputed composite tenant/chat key
+ *  when turn-liveness expires an abandoned turn across any tenant. */
+export function evictTurnRunByKey(compositeKey: string): void {
+	runs().delete(compositeKey);
 }
 
 /** The live turn handle for a chat, or undefined — the subscribe endpoint's
  *  and the abort channel's resolution point. */
 export function runningTurn(chatId: string): PiTurnHandle | undefined {
+	evictExpired(chatId);
 	return runs().get(key(chatId));
 }
 
@@ -90,6 +115,7 @@ export function runningTurn(chatId: string): PiTurnHandle | undefined {
  *  surfaces) may stop a running turn. not_running mirrors abortJob's
  *  honest 409 — there was nothing to abort, the caller refetches. */
 export function abortTurn(chatId: string): { ok: true } | { ok: false; reason: "not_running" } {
+	evictExpired(chatId);
 	const handle = runs().get(key(chatId));
 	if (!handle) return { ok: false, reason: "not_running" };
 	handle.abort();
