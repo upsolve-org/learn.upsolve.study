@@ -51,7 +51,7 @@ export function sideThreadReducer(state: SideThreadState | null, action: SideThr
 	if (threadId !== state.threadId) return state;
 	if (action.type === "snapshot" || action.type === "done") return {
 		...state, messages: action.thread.messages,
-		...(action.type === "done" || (action.type === "snapshot" && action.answering === false && action.thread.messages.at(-1)?.role === "assistant") ? { error: undefined } : {}),
+		...(action.type === "done" || (action.type === "snapshot" && action.answering === false && action.thread.messages.at(-1)?.role === "assistant" && action.thread.messages.at(-1)?.error === undefined) ? { error: undefined } : {}),
 		...(action.type === "done" ? { answering: false, streamText: "" } : {
 			...(action.answering !== undefined ? { answering: action.answering } : {}),
 			...(action.text !== undefined ? { streamText: action.text } : {}),
@@ -74,7 +74,7 @@ export function useSideThread(chatId: string, messages: readonly LhMessage[], ge
 	const serial = useRef(0);
 	const revision = useRef(0);
 	const refreshSerial = useRef(0);
-	const uncertain = useRef<{ segmentId: string; text: string; quote?: string; requestId: string } | null>(null);
+	const uncertain = useRef<{ threadId: string; segmentId: string; text: string; quote?: string; requestId: string } | null>(null);
 	const drafts = useRef(new Map<string, string>());
 	const [, syncExternalDraft] = useState(0);
 	const draftFor = useCallback((threadId: string) => drafts.current.get(threadId) ?? "", []);
@@ -102,12 +102,12 @@ export function useSideThread(chatId: string, messages: readonly LhMessage[], ge
 				answering: Object.hasOwn(payload.answering, thread.id), text: payload.answering[thread.id] ?? "" });
 		} catch { /* a later change/resync retries a detached view's read */ }
 	}, [chatId]);
-	useEffect(() => { void refresh(); return () => { refreshSerial.current++; connection.current?.controller.abort(); }; }, [refresh]);
+	useEffect(() => { void refresh(); return () => { refreshSerial.current++; uncertain.current = null; connection.current?.controller.abort(); }; }, [refresh]);
 	useServerEvent("side-chats-changed", (event) => { if (event.chatId === chatId) void refresh(); });
 	useServerEvent("record-changed", (event) => { if (event.chatId === chatId) void refresh(); });
 	useServerResync(() => { void refresh(); });
 
-	const consume = useCallback(async (response: Response, threadId: string, token: number) => {
+	const consume = useCallback(async (response: Response, threadId: string, token: number, clearUncertain = true) => {
 		if (token !== connection.current?.token) { await response.body?.cancel(); return; }
 		if (!response.ok) {
 			const body = await response.json().catch(() => null) as { error?: string | { message?: string } } | null;
@@ -123,7 +123,9 @@ export function useSideThread(chatId: string, messages: readonly LhMessage[], ge
 			if (event.thread) {
 				adopt(event.thread);
 				dispatch({ type: event.type === "done" ? "done" : "snapshot", thread: event.thread });
-				uncertain.current = null;
+				if (clearUncertain || (uncertain.current && event.thread.messages.some((message) => message.id === uncertain.current?.requestId))) {
+					uncertain.current = null;
+				}
 			} else if (event.type === "text") {
 				revision.current++; // an older GET must not rewind a newer stream tail
 				dispatch({ type: "text", threadId, text: event.text ?? "" });
@@ -156,25 +158,32 @@ export function useSideThread(chatId: string, messages: readonly LhMessage[], ge
 		const segmentId = sideSegmentId(messagesRef.current, source);
 		if (!segmentId) return;
 		const thread = threadsRef.current.find((entry) => entry.anchor.messageId === segmentId);
+		const nextThreadId = thread?.id ?? `side_${segmentId}`;
+		if (stateRef.current?.segmentId !== segmentId || stateRef.current?.threadId !== nextThreadId) {
+			uncertain.current = null;
+		}
 		dispatch({ type: "open", segmentId, anchor, passage, thread });
 		if (thread) attach(thread);
 		else { connection.current?.controller.abort(); connection.current = null; }
 	}, [attach]);
 	const close = useCallback((expectedThreadId?: string) => {
 		if (expectedThreadId && stateRef.current?.threadId !== expectedThreadId) return;
+		uncertain.current = null;
 		connection.current?.controller.abort(); connection.current = null;
 		dispatch({ type: "close" });
 	}, []);
 	const ask = useCallback(async (text: string, retry = false, expectedThreadId?: string): Promise<boolean> => {
 		const current = stateRef.current;
 		if (!current || (expectedThreadId && expectedThreadId !== current.threadId) || current.answering || (!text.trim() && !retry)) return false;
-		const passage = current.pendingPassage;
+		const passage = retry ? undefined : current.pendingPassage;
 		const quote = passage ? serializeCitation({ version: 1, chatId, messageId: passage.sourceMessageId, text: passage.text,
 			...(passage.selector ?? { start: 0, end: passage.text.length, prefix: "", suffix: "" }) }) : undefined;
 		const previous = uncertain.current;
-		const requestId = previous?.segmentId === current.segmentId && previous.text === text && previous.quote === quote
-			? previous.requestId : `ask_${crypto.randomUUID().replaceAll("-", "")}`;
-		uncertain.current = { segmentId: current.segmentId, text, quote, requestId };
+		const requestId = retry
+			? `retry_${crypto.randomUUID().replaceAll("-", "")}`
+			: previous?.threadId === current.threadId && previous.segmentId === current.segmentId && previous.text === text && previous.quote === quote
+				? previous.requestId : `ask_${crypto.randomUUID().replaceAll("-", "")}`;
+		if (!retry) uncertain.current = { threadId: current.threadId, segmentId: current.segmentId, text, quote, requestId };
 		connection.current?.controller.abort();
 		const controller = new AbortController(); const token = ++serial.current;
 		connection.current = { controller, token };
@@ -189,17 +198,19 @@ export function useSideThread(chatId: string, messages: readonly LhMessage[], ge
 					messageId: current.segmentId, partId: `${current.segmentId}-t0`, blockIndex: 0, blockText: "This teaching segment and its question.",
 				} }), text, quotes: passage ? [passage.text] : [], ...(quote ? { quoteCitations: [quote] } : {}), requestId, ...(retry ? { retry: true, threadId: current.threadId } : {}), ...(working ? { working } : {}) }),
 			});
-			if (!response.ok) { await consume(response, current.threadId, token); return false; }
+			if (!response.ok) { await consume(response, current.threadId, token, !retry); return false; }
 			// Accepted and durable before streaming: the UI can clear its draft.
-			dispatch({ type: "accepted", threadId: current.threadId });
-			void consume(response, current.threadId, token).catch((error) => {
+			if (!retry) dispatch({ type: "accepted", threadId: current.threadId });
+			void consume(response, current.threadId, token, !retry).catch((error) => {
 				if (!controller.signal.aborted && token === connection.current?.token) {
 					dispatch({ type: "error", threadId: current.threadId, error: String(error.message ?? error) }); void refresh();
 				}
 			});
 			return true;
 		} catch (error) {
-			if (!controller.signal.aborted && token === connection.current?.token) dispatch({ type: "error", threadId: current.threadId, error: String((error as Error).message ?? error), question: text });
+			if (!controller.signal.aborted && token === connection.current?.token) {
+				dispatch({ type: "error", threadId: current.threadId, error: String((error as Error).message ?? error), ...(retry ? {} : { question: text }) });
+			}
 			return false;
 		}
 	}, [chatId, consume, refresh]);

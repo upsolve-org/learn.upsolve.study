@@ -205,6 +205,12 @@ export function PracticeDock({ viewReader, problemCallId, input, expanded, onExp
 						type="button"
 						data-testid="practice-send"
 						disabled={(customInput ? !customInput.ready : (!thinking.trim() && !hasPendingInput)) || compactionRunning || preparing}
+						onKeyDown={(e) => {
+							if (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && !e.nativeEvent.isComposing && isInteractionScopeEligible(e.currentTarget, controller)) {
+								// Preserve native button Enter -> click activation without also bubbling to window useEnterSubmits.
+								e.stopPropagation();
+							}
+						}}
 						onClick={() => submit()}
 						className="ml-auto h-9 rounded-[6px] px-3.5 text-sm font-medium"
 					>
