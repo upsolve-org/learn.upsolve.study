@@ -184,16 +184,22 @@ describe("GET /api/attachments/[id]/[filename] hardening", () => {
 		assert.equal(semiRes.status, 200);
 		assert.equal(semiRes.headers.get("Content-Disposition"), `inline; filename="${semiName}"`);
 
-		// On POSIX, directly exercise safeDispositionFilename with raw quotes and backslashes on disk
+		// On POSIX, directly exercise safeDispositionFilename with raw quotes on disk
+		// and verify backslashes are still rejected by UPLOAD_VIRTUAL_PATH
 		if (process.platform !== "win32") {
 			const rawId = "22345678-1234-4123-8123-1234567890ab";
 			const rawDir = path.join(tmpRoot, "hosted", OWNER_A, "uploads", rawId);
 			fs.mkdirSync(rawDir, { recursive: true });
-			const rawName = 'bad"quote\\slash.txt';
-			fs.writeFileSync(path.join(rawDir, rawName), "posix payload");
-			const rawRes = await attachmentRequest(rawId, encodeURIComponent(rawName), OWNER_A);
-			assert.equal(rawRes.status, 200);
-			assert.equal(rawRes.headers.get("Content-Disposition"), 'inline; filename="bad_quote_slash.txt"');
+			const quoteName = 'bad"quote.txt';
+			fs.writeFileSync(path.join(rawDir, quoteName), "posix payload");
+			const quoteRes = await attachmentRequest(rawId, encodeURIComponent(quoteName), OWNER_A);
+			assert.equal(quoteRes.status, 200);
+			assert.equal(quoteRes.headers.get("Content-Disposition"), 'inline; filename="bad_quote.txt"');
+
+			const slashName = 'bad\\slash.txt';
+			fs.writeFileSync(path.join(rawDir, slashName), "posix slash");
+			const slashRes = await attachmentRequest(rawId, encodeURIComponent(slashName), OWNER_A);
+			assert.equal(slashRes.status, 404);
 		}
 	});
 
