@@ -74,14 +74,18 @@ export function SessionFind({ scopeRef, scrollContextRef }: {
 
 	const close = useCallback(() => {
 		clearSessionFindHighlights();
+		const target = previousFocus.current;
+		previousFocus.current = null;
 		setOpen(false);
-		if (isInteractionScopeEligible(previousFocus.current, controller)) previousFocus.current!.focus({ preventScroll: true });
+		if (target && target !== inputRef.current && isInteractionScopeEligible(target, controller)) {
+			target.focus({ preventScroll: true });
+		}
 	}, [controller]);
 
 	useEffect(() => {
 		const onFind = () => {
 			if (!isInteractionScopeEligible(scopeRef.current, controller)) return;
-			if (!open) previousFocus.current = document.activeElement as HTMLElement | null;
+			if (!open) previousFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 			setOpen(true);
 			// A second Mod+F focuses/selects the retained query, not a second bar.
 			if (open) { inputRef.current?.focus({ preventScroll: true }); inputRef.current?.select(); }
@@ -146,6 +150,7 @@ export function SessionFind({ scopeRef, scrollContextRef }: {
 
 	const step = (direction: 1 | -1) => {
 		const ranges = rangesRef.current;
+		if (ranges.length === 0) return;
 		const index = stepSessionMatch(indexRef.current, ranges.length, direction);
 		indexRef.current = index;
 		identityRef.current = ranges[index] ? sessionRangeIdentity(ranges[index]!) : null;
@@ -155,13 +160,14 @@ export function SessionFind({ scopeRef, scrollContextRef }: {
 	};
 
 	if (!open) return null;
-	const buttonClass = "flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40";
+	const buttonClass = "flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40";
+	const countText = !query ? "" : result.count === 0 ? "No matches" : `${result.index + 1} of ${result.count}`;
 	return (
 		<div
 			role="search"
 			aria-label="Session Find"
 			data-testid="session-find"
-			className="lh-no-drag flex h-10 shrink-0 items-center gap-2 border-b border-border px-6 font-ui text-sm"
+			className="lh-no-drag flex h-10 min-w-0 shrink-0 items-center gap-1.5 border-b border-border px-3 font-ui text-sm sm:gap-2 sm:px-6"
 			onKeyDown={(event) => {
 				if (event.key === "Enter") {
 					event.stopPropagation(); // NEVER reach question/global Enter submits.
@@ -169,7 +175,7 @@ export function SessionFind({ scopeRef, scrollContextRef }: {
 					event.preventDefault();
 					step(event.shiftKey ? -1 : 1);
 				} else if (event.key === "Escape") {
-					if (!isInteractionScopeEligible(inputRef.current, controller)) return;
+					if (event.defaultPrevented || controller?.isEscapeOwned(event) || !isInteractionScopeEligible(inputRef.current, controller)) return;
 					controller?.claimEscape(event);
 					event.preventDefault();
 					event.stopPropagation();
@@ -178,17 +184,35 @@ export function SessionFind({ scopeRef, scrollContextRef }: {
 			}}
 		>
 			<SearchIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-			<input
-				ref={inputRef}
-				aria-label="Find in session"
-				placeholder="Find in session…"
-				value={query}
-				onChange={(event) => setQuery(event.target.value)}
-				spellCheck={false}
-				className="lh-input min-w-0 flex-1 bg-transparent outline-none placeholder:text-muted-foreground"
-			/>
-			<output aria-live="polite" data-testid="session-find-count" className="shrink-0 text-xs tabular-nums text-muted-foreground">
-				{query ? `${result.index + 1}/${result.count}` : ""}
+			<div className="relative flex min-w-0 flex-1 items-center">
+				<input
+					ref={inputRef}
+					aria-label="Find in session"
+					placeholder="Find in session…"
+					value={query}
+					onChange={(event) => setQuery(event.target.value)}
+					spellCheck={false}
+					className="lh-input min-w-0 flex-1 bg-transparent pr-6 outline-none placeholder:text-muted-foreground"
+				/>
+				{query !== "" && (
+					<button
+						type="button"
+						data-testid="session-find-clear"
+						aria-label="Clear find query"
+						title="Clear find query"
+						onMouseDown={(event) => event.preventDefault()}
+						onClick={() => {
+							setQuery("");
+							inputRef.current?.focus({ preventScroll: true });
+						}}
+						className="absolute right-0 flex size-5 items-center justify-center rounded-xs text-muted-foreground/70 transition-colors hover:text-foreground focus-visible:text-foreground focus-visible:ring-1 focus-visible:ring-ring"
+					>
+						<XIcon className="size-3" aria-hidden />
+					</button>
+				)}
+			</div>
+			<output aria-live="polite" aria-atomic="true" data-testid="session-find-count" className="shrink-0 text-xs tabular-nums text-muted-foreground">
+				{countText}
 			</output>
 			<button type="button" aria-label="Previous match" title="Previous match (Shift+Enter)" className={buttonClass}
 				disabled={!result.count} onMouseDown={(event) => event.preventDefault()} onClick={() => step(-1)}>

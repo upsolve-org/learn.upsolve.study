@@ -18,7 +18,7 @@
  * The practice pick flow mirrors GraphView's contract verbatim (home
  * lifts the pick set; the chip opens the overlay in select mode).
  */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ListTreeIcon } from "lucide-react";
 import { ChainTableOverlay } from "@/components/chain-table.tsx";
 import { GraphCostControl } from "@/components/graph-view.tsx";
@@ -45,7 +45,7 @@ export function KnowledgeSummary({
 	const empty =
 		propositions === 0 && chains === 0 && teachSessions === 0 && practiceSessions === 0 && importedNotes === 0;
 	return (
-		<div data-testid="knowledge-summary" className="flex flex-col items-center text-center">
+		<div data-testid="knowledge-summary" className="flex max-w-full flex-col items-center px-4 text-center">
 			{/* Own-line law (owner, 2026-10-06): every count sits on its own
 			    row — no dot separators; the two blocks (graph, sessions)
 			    part with one empty line; the notes COUNT (never the file
@@ -98,20 +98,65 @@ export function MinimalHome({
 	const [costs, setCosts] = useState<GraphCostSummary | null>(null);
 	const [chats, setChats] = useState<ChatSummary[]>([]);
 	const [chainsOpen, setChainsOpen] = useState(false);
+	const [loadError, setLoadError] = useState(false);
+	const mountedRef = useRef(true);
+	const requestSeqRef = useRef(0);
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => { mountedRef.current = false; };
+	}, []);
 
 	const readState = useCallback(() => {
+		const seq = ++requestSeqRef.current;
+		const isCurrent = () => mountedRef.current && requestSeqRef.current === seq;
+		let graphFailed = false;
+		let chatsFailed = false;
+		let settled = 0;
+		const markSettled = () => {
+			settled++;
+			if (settled === 2 && isCurrent()) setLoadError(graphFailed || chatsFailed);
+		};
 		fetch("/api/graph")
-			.then((res) => res.json() as Promise<GraphSnapshot>)
-			.then(setSnapshot)
-			.catch(() => {});
+			.then(async (res) => {
+				if (!res.ok) throw new Error(`HTTP ${res.status}`);
+				const data = (await res.json()) as GraphSnapshot;
+				if (!data || !Array.isArray(data.propositions) || !Array.isArray(data.chains)) {
+					throw new Error("Invalid graph snapshot");
+				}
+				return data;
+			})
+			.then((data) => {
+				if (isCurrent()) setSnapshot(data);
+			})
+			.catch(() => {
+				graphFailed = true;
+			})
+			.finally(markSettled);
 		fetch("/api/graph/costs")
-			.then((res) => res.json() as Promise<GraphCostSummary>)
-			.then(setCosts)
+			.then(async (res) => {
+				if (!res.ok) throw new Error(`HTTP ${res.status}`);
+				const data = (await res.json()) as GraphCostSummary;
+				if (!data || !Array.isArray(data.runs)) throw new Error("Invalid cost summary");
+				return data;
+			})
+			.then((data) => {
+				if (isCurrent()) setCosts(data);
+			})
 			.catch(() => {});
 		fetch("/api/chats")
-			.then((res) => res.json() as Promise<{ chats: ChatSummary[] }>)
-			.then((body) => setChats(body.chats))
-			.catch(() => {});
+			.then(async (res) => {
+				if (!res.ok) throw new Error(`HTTP ${res.status}`);
+				const body = (await res.json()) as { chats?: ChatSummary[] };
+				if (!body || !Array.isArray(body.chats)) throw new Error("Invalid chat list");
+				return body.chats;
+			})
+			.then((list) => {
+				if (isCurrent()) setChats(list);
+			})
+			.catch(() => {
+				chatsFailed = true;
+			})
+			.finally(markSettled);
 	}, []);
 	useEffect(() => {
 		readState();
@@ -133,16 +178,33 @@ export function MinimalHome({
 	const practiceSessions = chats.filter((c) => c.kind === "practice").length;
 
 	return (
-		<div className="relative h-full">
+		<div className="relative h-full min-w-0 overflow-x-clip">
 			{/* The quiet summary — centered, biased up off the composer. */}
-			<div className="pointer-events-none flex h-full items-center justify-center pb-40">
+			<div className="pointer-events-none flex h-full flex-col items-center justify-center gap-3 pb-40 pt-14">
 				<KnowledgeSummary
-					propositions={snapshot?.propositions.length ?? 0}
-					chains={snapshot?.chains.length ?? 0}
+					propositions={snapshot?.propositions?.length ?? 0}
+					chains={snapshot?.chains?.length ?? 0}
 					teachSessions={teachSessions}
 					practiceSessions={practiceSessions}
 					importedNotes={Object.keys(snapshot?.fileSources ?? {}).length}
 				/>
+				{loadError && (
+					<div
+						role="alert"
+						data-testid="minimal-home-error"
+						className="pointer-events-auto flex max-w-[calc(100%-2rem)] flex-wrap items-center justify-center gap-2 rounded-sm border border-destructive/40 bg-destructive/10 px-3 py-1.5 text-xs text-foreground"
+					>
+						<span>Couldn’t refresh your knowledge summary.</span>
+						<button
+							type="button"
+							data-testid="minimal-home-retry"
+							onClick={readState}
+							className="underline underline-offset-2 hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring"
+						>
+							Retry
+						</button>
+					</div>
+				)}
 			</div>
 
 			{/* The chrome survivors in the graph view's own places (owner,
@@ -155,16 +217,16 @@ export function MinimalHome({
 			    canvas things and stay gone; Import ALWAYS renders (the
 			    entry law). */}
 			<div className="lh-no-drag lh-wco-floating absolute right-2 top-2 z-10 flex max-w-[calc(100%-5.5rem)] flex-col items-end gap-2">
-				<div className="flex min-w-0 items-start gap-2">
+				<div className="flex min-w-0 max-w-full flex-wrap items-start justify-end gap-2">
 					<div className="graph-chrome-fade-in shrink-0 rounded-xl border bg-card/85 px-1 py-[3px] shadow-lg backdrop-blur">
 						<Hint label="Every reasoning chain" side="bottom">
 							<button
 								type="button"
 								onClick={() => setChainsOpen(true)}
 								data-testid="open-chain-table"
-								className="flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs text-muted-foreground transition-colors hover:bg-accent"
+								className="flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs text-muted-foreground transition-colors hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring"
 							>
-								<ListTreeIcon className="size-3" />
+								<ListTreeIcon className="size-3" aria-hidden="true" />
 								Chains
 							</button>
 						</Hint>
@@ -176,7 +238,7 @@ export function MinimalHome({
 					notices={notesImport.notices}
 					onClear={notesImport.clearFeedback}
 				/>
-				{costs && costs.runs.length > 0 && <GraphCostControl costs={costs} />}
+				{costs && Array.isArray(costs.runs) && costs.runs.length > 0 && <GraphCostControl costs={costs} />}
 			</div>
 
 			{/* The chain table — the STANDARD overlay, unchanged, behind its

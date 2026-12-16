@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, type ReactElement, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
 import { HostDialog } from "@/components/host-dialog";
 import type { ChatDeleteMode, ChatListItem } from "@/src/core";
 
@@ -51,49 +51,74 @@ export function DeleteSessionDialog({
 }) {
 	const [traces, setTraces] = useState(false);
 	const [busy, setBusy] = useState(false);
+	const inFlightRef = useRef(false);
+	const activeChatIdRef = useRef<string | null>(chat?.id ?? null);
+	activeChatIdRef.current = chat?.id ?? null;
+	const mountedRef = useRef(true);
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => { mountedRef.current = false; };
+	}, []);
 	// Retry IS pressing Delete again: the mode always derives from the
 	// checkbox's current state (a toggle between failure and retry is a
 	// change of intent, honored as such — the checkbox is disabled while
 	// busy, so no mid-flight switches).
 	const [failure, setFailure] = useState<{ code: string; error: string } | null>(null);
 
-	// Fresh state per session: closing resets, opening a new chat starts clean.
+	// Fresh state per session: closing or switching to another chat starts clean.
+	const chatId = chat?.id ?? null;
 	useEffect(() => {
-		if (!chat) {
-			setTraces(false);
-			setBusy(false);
-			setFailure(null);
-		}
-	}, [chat]);
+		inFlightRef.current = false;
+		setTraces(false);
+		setBusy(false);
+		setFailure(null);
+	}, [chatId]);
 
 	const run = async () => {
-		if (!chat || busy) return;
+		if (!chat || inFlightRef.current) return;
+		const targetId = chat.id;
 		const mode: ChatDeleteMode = traces ? "delete-nodes" : "preserve-graph";
+		inFlightRef.current = true;
 		setBusy(true);
 		setFailure(null);
 		try {
-			const res = await fetch(`/api/chats/${chat.id}?mode=${mode}`, { method: "DELETE" });
-			const body = (await res.json()) as {
+			const res = await fetch(`/api/chats/${encodeURIComponent(targetId)}?mode=${mode}`, { method: "DELETE" });
+			const body = (await res.json().catch(() => ({}))) as {
 				ok?: boolean;
 				error?: string;
 				code?: string;
 				graphRevision?: number;
 			};
+			if (!mountedRef.current || activeChatIdRef.current !== targetId) return;
 			if (!res.ok) {
 				// 409 (turn/jobs running) and 503 (extraction winding down) are
 				// both retryable — keep the dialog open, show the server's line.
-				setFailure({ code: body.code ?? "error", error: body.error ?? `Delete failed (${res.status})` });
+				const errorMessage =
+					typeof body.error === "string" && body.error.trim()
+						? body.error
+						: `Delete failed (${res.status})`;
+				setFailure({ code: typeof body.code === "string" && body.code ? body.code : "error", error: errorMessage });
+				inFlightRef.current = false;
 				setBusy(false);
 				return;
 			}
-			onDeleted(chat.id, mode, body.graphRevision ?? 0);
+			inFlightRef.current = false;
+			setBusy(false);
+			onDeleted(targetId, mode, typeof body.graphRevision === "number" ? body.graphRevision : 0);
 		} catch {
+			if (!mountedRef.current || activeChatIdRef.current !== targetId) return;
 			setFailure({ code: "network", error: "Delete failed — network error. Try again." });
+			inFlightRef.current = false;
 			setBusy(false);
 		}
 	};
 
 	if (!chat) return null;
+
+	const safeClose = () => {
+		if (inFlightRef.current || busy) return;
+		onClose();
+	};
 
 	return <DeleteSessionBody
 				chat={chat}
@@ -101,12 +126,12 @@ export function DeleteSessionDialog({
 				busy={busy}
 				failure={failure}
 				onTraces={(next) => setTraces(next)}
-				onClose={onClose}
+				onClose={safeClose}
 				onRun={() => void run()}
 				renderFrame={(frame) => <HostDialog open frame={frame} onClose={() => {
-					if (busy) return "blocked";
+					if (inFlightRef.current || busy) return "blocked";
 					onClose(); return "closed";
-				}} backdropProps={{ className: "fixed inset-0 z-50 flex items-center justify-center bg-background/80" }}>{frame.props.children}</HostDialog>}
+				}} backdropProps={{ className: "fixed inset-0 z-50 flex items-center justify-center bg-background/80 p-4" }}>{frame.props.children}</HostDialog>}
 			/>;
 }
 
@@ -139,7 +164,7 @@ export function DeleteSessionBody({
 			aria-label="Delete session"
 			data-testid="delete-session-dialog"
 			onClick={(e) => e.stopPropagation()}
-			className="w-[32rem] max-w-[calc(100vw-2rem)] rounded-xl border bg-card p-5 shadow-xl"
+			className="max-h-[calc(100dvh-2rem)] w-[32rem] max-w-[calc(100vw-2rem)] overflow-y-auto rounded-xl border bg-card p-5 shadow-xl"
 		>
 			<h2 className="text-sm font-semibold text-destructive">Delete session?</h2>
 			{/* The session name below the title in JetBrains Mono (owner,
@@ -147,8 +172,8 @@ export function DeleteSessionBody({
 			    code. Owner, 2026-10-13 polish: normal text-sm size (was
 			    sized-up text-lg), still white. Same shape as the node
 			    dialog. */}
-			<div className="mt-1.5">
-				<code data-testid="session-name-code" className="font-mono text-sm text-foreground">
+			<div className="mt-1.5 min-w-0">
+				<code data-testid="session-name-code" className="font-mono text-sm text-foreground break-words">
 					{chat.title}
 				</code>
 			</div>
@@ -177,15 +202,15 @@ export function DeleteSessionBody({
 				<div
 					role="alert"
 					data-testid="delete-failure"
-					className="mt-3 rounded-sm border border-border/60 px-3 py-2 text-xs"
+					className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-sm border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs"
 				>
-					<span className="text-foreground">{failure.error}</span>
+					<span className="min-w-0 flex-1 break-words text-foreground">{failure.error}</span>
 					<button
 						type="button"
 						data-testid="delete-retry"
 						onClick={onRun}
 						disabled={busy}
-						className="ml-3 text-xs text-foreground underline-offset-2 hover:underline disabled:opacity-40"
+						className="shrink-0 text-xs text-foreground underline-offset-2 hover:underline focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
 					>
 						Try again
 					</button>
@@ -200,7 +225,7 @@ export function DeleteSessionBody({
 					data-testid="delete-cancel"
 					onClick={onClose}
 					disabled={busy}
-					className="rounded-sm px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground disabled:opacity-40"
+					className="rounded-sm px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
 				>
 					Cancel
 				</button>
@@ -209,7 +234,7 @@ export function DeleteSessionBody({
 					data-testid="delete-confirm"
 					onClick={onRun}
 					disabled={busy}
-					className="rounded-sm border border-destructive/50 bg-destructive/10 px-3 py-1.5 text-xs text-destructive transition-colors hover:bg-destructive/20 disabled:opacity-40"
+					className="rounded-sm border border-destructive/50 bg-destructive/10 px-3 py-1.5 text-xs text-destructive transition-colors hover:bg-destructive/20 focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
 				>
 					{busy ? "Deleting…" : "Delete"}
 				</button>

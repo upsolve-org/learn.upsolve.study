@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useId, useLayoutEffect, useRef, useState } from "react";
 import { ArrowRightIcon, CornerDownLeftIcon, SquareIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { PathInput } from "@/components/path-input";
@@ -61,6 +61,7 @@ export function ChatSessionComposer({
 	nextProblem,
 	onNext,
 	pendingInput = false,
+	error,
 }: {
 	busy: boolean;
 	value: string;
@@ -77,6 +78,7 @@ export function ChatSessionComposer({
 	nextProblem?: boolean;
 	onNext?: () => void;
 	pendingInput?: boolean;
+	error?: string | null;
 }) {
 	const [draft, setDraft] = useState(value);
 	useLayoutEffect(() => { setDraft(value); }, [revision, value]);
@@ -100,6 +102,7 @@ export function ChatSessionComposer({
 			placeholder={placeholder}
 			nextProblem={nextProblem}
 			onNext={onNext}
+			error={error}
 		/>
 	);
 }
@@ -119,6 +122,7 @@ export function Composer({
 	onNext,
 	defaultDropTarget = true,
 	fileInsertion = true,
+	error,
 }: {
 	busy: boolean;
 	value: string;
@@ -147,31 +151,57 @@ export function Composer({
 	/** Neutral plugin composers opt out without changing core defaults. */
 	defaultDropTarget?: boolean;
 	fileInsertion?: boolean;
+	/** Optional composer-level error notice rendered with role="alert". */
+	error?: string | null;
 }) {
 	const controller = useOptionalInteractionLayers();
+	const errorId = useId();
+	const actingRef = useRef(false);
 	const act = () => {
+		if (actingRef.current) return;
 		const action = enterAction({ busy, canSend, nextProblem });
-		if (action === "stop") onStop();
-		else if (action === "send") onSend();
-		else if (action === "next") onNext?.();
+		if (action === "none") return;
+		actingRef.current = true;
+		try {
+			if (action === "stop") onStop();
+			else if (action === "send") onSend();
+			else if (action === "next") onNext?.();
+		} finally {
+			queueMicrotask(() => {
+				actingRef.current = false;
+			});
+		}
 	};
 	const ownInputRef = useRef<HTMLDivElement>(null);
 	const editorRef = inputRef ?? ownInputRef;
+	const hasError = typeof error === "string" && error.trim().length > 0;
 	return (
 		<form
 			data-testid="composer"
-			className="flex items-end gap-1.5 p-1.5"
+			className="flex min-w-0 flex-wrap items-end gap-1.5 p-1.5 sm:flex-nowrap"
 			onSubmit={(e) => {
 				e.preventDefault();
 				act();
 			}}
 		>
+			{hasError && (
+				<p
+					id={errorId}
+					role="alert"
+					data-testid="composer-error"
+					className="w-full basis-full break-words px-2.5 pt-1 text-xs text-destructive"
+				>
+					{error}
+				</p>
+			)}
 			<PathInput
 				ref={editorRef}
 				value={value}
 				onValueChange={onChange}
 				defaultDropTarget={defaultDropTarget}
 				fileInsertion={fileInsertion}
+				aria-invalid={hasError ? "true" : undefined}
+				aria-describedby={hasError ? errorId : undefined}
 				onKeyDown={(e) => {
 					if (!isInteractionScopeEligible(e.currentTarget, controller)) return;
 					// Esc ends dictation before anything else Esc might someday mean
@@ -188,17 +218,20 @@ export function Composer({
 					// Chat convention: Enter sends, Shift+Enter is a newline.
 					// ⌘/Ctrl+Enter also sends — the universal submit shortcut
 					// across every input in the app (thinking field, answers).
-					if (e.key === "Enter" && (e.metaKey || e.ctrlKey || !e.shiftKey)) {
+					// Ignore key-repeat so holding Enter cannot double-submit or
+					// send and immediately stop a newly started turn.
+					if (e.key === "Enter" && !e.altKey && (e.metaKey || e.ctrlKey || !e.shiftKey)) {
 						e.preventDefault();
-						act();
+						if (!e.repeat) act();
 					}
 				}}
 				placeholder={placeholder}
 				autoFocus={autoFocus}
-				className="field-sizing-content lh-input max-h-48 min-h-10 flex-1 resize-none bg-transparent px-2.5 py-2 outline-none placeholder:text-muted-foreground"
+				className="field-sizing-content lh-input max-h-48 min-h-10 min-w-[9rem] flex-1 resize-none bg-transparent px-2.5 py-2 outline-none placeholder:text-muted-foreground"
 			/>
-			<AttachFilesButton editorRef={editorRef} />
-			{/* The button follows the text (owner report 2026-10-03): while
+			<div className="ml-auto flex shrink-0 items-center gap-1.5">
+				<AttachFilesButton editorRef={editorRef} />
+				{/* The button follows the text (owner report 2026-10-03): while
 				 a turn runs WITH text typed it stays the SEND affordance
 				 (click = steer — steering must be clickable, not Enter-only);
 				 only an empty composer morphs it to Stop. ESC keeps its
@@ -217,10 +250,10 @@ export function Composer({
 						type="submit"
 						data-testid="next-problem-button"
 						aria-label="Next problem"
-						className="flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-none border border-[#46c94c] bg-[#157a1a] px-4 font-ui text-xs font-medium uppercase tracking-[0.08em] text-white transition-[background-color,border-color,transform,box-shadow] duration-150 ease-[var(--ease-arrival)] hover:-translate-y-px hover:border-[#6ee773] hover:bg-[#1b9221] hover:shadow-[var(--shadow-lift)] active:translate-y-0"
+						className="flex h-10 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-none border border-[#46c94c] bg-[#157a1a] px-3 font-ui text-xs font-medium uppercase tracking-[0.08em] text-white transition-[background-color,border-color,transform,box-shadow] duration-150 ease-[var(--ease-arrival)] hover:-translate-y-px hover:border-[#6ee773] hover:bg-[#1b9221] hover:shadow-[var(--shadow-lift)] focus-visible:ring-1 focus-visible:ring-ring active:translate-y-0 sm:px-4"
 					>
 						Next problem
-						<ArrowRightIcon className="size-4" />
+						<ArrowRightIcon className="size-4 shrink-0" aria-hidden="true" />
 					</button>
 				) : (
 					<button
@@ -228,15 +261,16 @@ export function Composer({
 						aria-label={busy && !canSend ? "Stop" : "Send"}
 						disabled={!busy && !canSend}
 						className={cn(
-							"flex size-10 shrink-0 items-center justify-center rounded-none border transition-[background-color,border-color,transform,box-shadow,opacity] duration-150 ease-[var(--ease-arrival)] hover:-translate-y-px hover:shadow-[var(--shadow-lift)] active:translate-y-0 disabled:translate-y-0 disabled:shadow-none",
+							"flex size-10 shrink-0 items-center justify-center rounded-none border transition-[background-color,border-color,transform,box-shadow,opacity] duration-150 ease-[var(--ease-arrival)] hover:-translate-y-px hover:shadow-[var(--shadow-lift)] focus-visible:ring-1 focus-visible:ring-ring active:translate-y-0 disabled:translate-y-0 disabled:shadow-none",
 							busy && !canSend
 								? "border-[#f26b61] bg-[#a62418] text-white hover:bg-[#b82c20]"
 								: "border-[#46c94c] bg-[#157a1a] text-white hover:border-[#6ee773] hover:bg-[#1b9221] disabled:opacity-40",
 						)}
 					>
-						{busy && !canSend ? <SquareIcon className="size-4" /> : <CornerDownLeftIcon className="size-5" />}
+						{busy && !canSend ? <SquareIcon className="size-4" aria-hidden="true" /> : <CornerDownLeftIcon className="size-5" aria-hidden="true" />}
 					</button>
 				)}
+			</div>
 		</form>
 	);
 }

@@ -57,9 +57,31 @@ const STORAGE_KEY = "lh:sidebar-open";
 import type { ChatGPTControlBridge, NativeSubscriptionControlBridge } from "@/src/core";
 import { FilePathDropZone } from "@/components/file-path-drop-zone";
 const SIDEBAR_AUTOCLOSE = 928;
+const MOBILE_BREAKPOINT = 768;
 
 // Module scope, guarded for SSR (the server has no navigator).
 const IS_ELECTRON = typeof navigator !== "undefined" && navigator.userAgent.includes("Electron");
+
+function isMobileBrowserViewport(): boolean {
+	if (IS_ELECTRON || typeof window === "undefined") return false;
+	return typeof window.innerWidth === "number" && window.innerWidth > 0 && window.innerWidth < MOBILE_BREAKPOINT;
+}
+
+function readStorage(key: string): string | null {
+	try {
+		return window.localStorage.getItem(key);
+	} catch {
+		return null;
+	}
+}
+
+function writeStorage(key: string, value: string): void {
+	try {
+		window.localStorage.setItem(key, value);
+	} catch {
+		/* storage unavailable or quota exceeded */
+	}
+}
 
 declare global {
 	interface Window {
@@ -132,9 +154,10 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 		const off = window.lh?.onZoom?.(setZoomVar);
 		void window.lh?.getZoom?.().then(setZoomVar);
 
-		const stored = localStorage.getItem(STORAGE_KEY);
-		// Default: open (first run introduces the sidebar).
-		setOpen(stored === null ? true : stored === "1");
+		const stored = readStorage(STORAGE_KEY);
+		// Default: open on desktop (first run introduces the sidebar), closed
+		// on narrow mobile browser viewports so the content isn't crushed.
+		setOpen(stored === null ? !isMobileBrowserViewport() : stored === "1");
 		setMounted(true);
 		return () => off?.();
 	}, []);
@@ -157,17 +180,17 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 		// listener flips `narrow` and the sidebar appears. The preference
 		// persists like any other open, so a restart at a narrow width
 		// still auto-restores when widened.
-		if (narrow && !open) {
-			localStorage.setItem(STORAGE_KEY, "0");
+		if (narrow) {
+			writeStorage(STORAGE_KEY, "1");
 			setOpen(true);
 			window.lh?.expandWindow();
 			return;
 		}
 		setOpen((v) => {
-			localStorage.setItem(STORAGE_KEY, v ? "0" : "1");
+			writeStorage(STORAGE_KEY, v ? "0" : "1");
 			return !v;
 		});
-	}, [narrow, open]);
+	}, [narrow]);
 
 	// ⌘B: the global shortcut dispatches kbdEventForAction("toggle-sidebar")
 	// and the context answers on exactly that name — the shared spelling
@@ -216,15 +239,16 @@ export function SidebarToggle() {
 				variant="ghost"
 				size="icon"
 				aria-label="Open sidebar"
+				aria-expanded={open}
 				aria-hidden={open}
 				tabIndex={open ? -1 : 0}
 				onClick={toggle}
-				className={cn("sidebar-motion duration-200", open ? "pointer-events-none opacity-0" : "opacity-100")}
+				className={cn("sidebar-motion duration-200 focus-visible:ring-1 focus-visible:ring-ring", open ? "pointer-events-none opacity-0" : "opacity-100")}
 			>
 				{/* Owner, round 6: size-4, SAME as the close glyph — the toggle
 				    must not grow when the sidebar is closed (it did: size-5 here).
 				    The small look is the standard, both directions. */}
-				<PanelLeftOpenIcon className="size-4" />
+				<PanelLeftOpenIcon className="size-4" aria-hidden="true" />
 			</Button>
 			</Hint>
 		</span>
@@ -310,9 +334,10 @@ export function SessionRow({
 			type="button"
 			onClick={onOpen}
 			onContextMenu={onContextMenu}
+			aria-current={active ? "page" : undefined}
 			data-testid={kbdSelected ? "session-row-kbd" : "session-row"}
 			className={cn(
-				"relative mb-0.5 flex w-full items-center gap-2 rounded-none border-l-2 border-transparent px-3 py-2 text-left transition-[background-color,border-color,color,padding-left] duration-150 ease-[var(--ease-arrival)] hover:bg-accent/70 hover:pl-4",
+				"relative mb-0.5 flex w-full min-w-0 items-center gap-2 rounded-none border-l-2 border-transparent px-3 py-2 text-left transition-[background-color,border-color,color,padding-left] duration-150 ease-[var(--ease-arrival)] hover:bg-accent/70 hover:pl-4 focus-visible:bg-accent/60",
 				active && "border-l-[var(--lh-accent)] bg-success/12 text-foreground",
 				kbdSelected && !active && "bg-accent/60 ring-1 ring-border",
 			)}
@@ -325,7 +350,7 @@ export function SessionRow({
 				    rule, finally applied to the picker too (owner, typography
 				    round): mono = chrome, Source Sans = human words. */}
 				<span className="block truncate font-prose text-(length:--lh-prose-size)">{chat.title}</span>
-				<span className="block text-xs text-muted-foreground">{sessionMeta(chat)}</span>
+				<span className="block truncate text-xs text-muted-foreground">{sessionMeta(chat)}</span>
 			</span>
 			{/* The dumbbell rides the FAR RIGHT (owner round 6, 2026-10-05) —
 			    was left of the name; right-aligned keeps the titles flush with
@@ -345,6 +370,7 @@ export function RenameRow({ chat, onCommit, onCancel }: { chat: ChatListItem; on
 	const [draft, setDraft] = useState(chat.title);
 	const interactions = useOptionalInteractionLayers();
 	const inputRef = useRef<HTMLInputElement | null>(null);
+	const doneRef = useRef(false);
 	useEffect(() => {
 		const el = inputRef.current;
 		if (el) {
@@ -352,6 +378,11 @@ export function RenameRow({ chat, onCommit, onCancel }: { chat: ChatListItem; on
 			el.select();
 		}
 	}, []);
+	const finishCommit = () => {
+		if (doneRef.current) return;
+		doneRef.current = true;
+		onCommit(draft);
+	};
 	return (
 		<div
 			data-testid="session-rename-row"
@@ -370,13 +401,17 @@ export function RenameRow({ chat, onCommit, onCancel }: { chat: ChatListItem; on
 					value={draft}
 					spellCheck={false}
 					onChange={(e) => setDraft(e.target.value)}
-					onBlur={() => onCommit(draft)}
+					onBlur={finishCommit}
 					onKeyDown={(e) => {
-						if (e.key === "Enter") e.currentTarget.blur();
+						if (e.key === "Enter") {
+							e.preventDefault();
+							finishCommit();
+						}
 						if (e.key === "Escape") {
 							if (interactions && !interactions.isElementEligible(e.currentTarget)) return;
 							interactions?.claimEscape(e);
 							e.stopPropagation(); // discard, not also the sidebar/chat chains
+							doneRef.current = true;
 							onCancel();
 						}
 					}}
@@ -404,27 +439,34 @@ function SessionsSidebar() {
 		(p) => p.info.id === "flashcards" && p.info.enabled && p.phase === "active",
 	);
 	const [chats, setChats] = useState<ChatListItem[] | null>(null);
+	const [loadError, setLoadError] = useState(false);
+	const [renameError, setRenameError] = useState("");
 	const [query, setQuery] = useState("");
 	const [kindFilter, setKindFilter] = useState<SessionKindFilter>("all");
 	useEffect(() => {
-		const stored = window.localStorage.getItem(KIND_FILTER_KEY);
+		const stored = readStorage(KIND_FILTER_KEY);
 		if (stored === "teach" || stored === "all" || stored === "practice") setKindFilter(stored);
 	}, []);
 	const setFilter = useCallback((f: SessionKindFilter) => {
 		setKindFilter(f);
-		window.localStorage.setItem(KIND_FILTER_KEY, f);
+		writeStorage(KIND_FILTER_KEY, f);
 	}, []);
 	const pathname = usePathname();
 	const router = useRouter();
 	const { open: openSettings } = useSettingsDialog();
+
+	const closeOnMobileNavigate = useCallback(() => {
+		if (open && isMobileBrowserViewport()) toggle();
+	}, [open, toggle]);
 
 	/* New session (owner, 2026-09-13): NO POST — the button opens the
 	   sessionless draft view; the session is created only when the first
 	   message is sent (and that message becomes its title). Search: a
 	   client-side filter over the poll snapshot — no server round trip. */
 	const newSession = useCallback(() => {
+		closeOnMobileNavigate();
 		router.push("/chat/new");
-	}, [router]);
+	}, [closeOnMobileNavigate, router]);
 
 	/* FUZZY (owner round 8, 2026-10-05): subsequence match ranked by
 	 * fuzzyScore — prefix beats word-boundary beats scattered. Empty query
@@ -457,9 +499,13 @@ function SessionsSidebar() {
 			const d = (await res.json()) as { chats: ChatListItem[] };
 			if (!Array.isArray(d.chats)) throw new Error("Invalid chat list response");
 			setChats(d.chats);
+			setLoadError(false);
 		} catch {
-			// a transient failure keeps the last snapshot
-			setChats((prev) => prev ?? []);
+			// a transient failure keeps the last snapshot; surface error if no snapshot exists
+			setChats((prev) => {
+				if (prev === null) setLoadError(true);
+				return prev ?? [];
+			});
 		} finally {
 			refreshInFlightRef.current = false;
 		}
@@ -597,16 +643,21 @@ function SessionsSidebar() {
 		setRenamingId(null);
 		const t = next.trim();
 		if (t === "") return;
+		setRenameError("");
 		try {
-			const res = await fetch(`/api/chats/${id}`, {
+			const res = await fetch(`/api/chats/${encodeURIComponent(id)}`, {
 				method: "PUT",
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify({ title: t }),
 			});
-			if (!res.ok) throw new Error(`rename failed: ${res.status}`);
+			if (!res.ok) {
+				const body = (await res.json().catch(() => ({}))) as { error?: string };
+				throw new Error(typeof body.error === "string" && body.error.trim() ? body.error : `Rename failed (${res.status})`);
+			}
 			window.dispatchEvent(new CustomEvent("lh:chat-renamed", { detail: { id, title: t } }));
 		} catch (err) {
 			console.error("rename failed:", err); // keep the old title
+			setRenameError(err instanceof Error && err.message.trim() ? err.message : "Couldn’t rename session. Try again.");
 		}
 	}, []);
 
@@ -652,249 +703,311 @@ function SessionsSidebar() {
 	}, [open, pathname, refresh]);
 
 	return (
-		<aside
-			className={cn("sidebar-motion shrink-0 overflow-hidden duration-250 ease-[var(--ease-arrival)]", open ? "w-72" : "w-0")}
-			aria-hidden={!open}
-		>
-			<div className="flex h-full w-72 flex-col border-r border-border bg-well">
-				{/* LH wordmark — the owner's header; close toggle sits at the edge.
+		<>
+			{open && (
+				<div
+					data-testid="sidebar-mobile-backdrop"
+					aria-hidden="true"
+					onClick={toggle}
+					className="fixed inset-0 z-30 bg-background/60 md:hidden"
+				/>
+			)}
+			<aside
+				className={cn(
+					"sidebar-motion shrink-0 overflow-hidden duration-250 ease-[var(--ease-arrival)] max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-40 md:static md:z-auto",
+					open ? "w-[min(18rem,calc(100vw-3rem))] md:w-72" : "w-0",
+				)}
+				aria-hidden={!open}
+				inert={!open}
+			>
+				<div className="flex h-full w-72 max-w-[calc(100vw-3rem)] flex-col border-r border-border bg-well md:max-w-none">
+					{/* LH wordmark — the owner's header; close toggle sits at the edge.
 				    Merged chrome (2026-09-17): in Electron this band is the
 				    window's drag surface and starts after the traffic lights
 				    (.lh-lights-gutter); in the browser those classes are inert. */}
-				<div className="lh-drag lh-lights-gutter flex items-center justify-between px-4 py-3">
-					{/* The owner's mark (2026-09-17) replaces the "LH" text — still the
+					<div className="lh-drag lh-lights-gutter flex items-center justify-between px-4 py-3">
+						{/* The owner's mark (2026-09-17) replaces the "LH" text — still the
 					    home link, still vertically centered by the band's items-center.
 					    The 92px .lh-lights-gutter keeps it clear of the traffic lights
 					    with the lights' own edge-inset as the gap. */}
-					{/* Hover mirrors the ghost toggle buttons (owner ask, 2026-09-17):
+						{/* Hover mirrors the ghost toggle buttons (owner ask, 2026-09-17):
 					    same size-9 chip geometry, same hover:bg-accent treatment. */}
-					<Hint
-						// Kept (owner, subtlety round 2026-09-25) but to the RIGHT
-						// of the logo, carrying its real shortcut: ⌘G jumps to
-						// the graph view (keyboard-shortcuts routes it to "/",
-						// the same destination as this logo).
-						label="Home"
-						action="jump-graph"
-						side="right"
-					>
-						<Link
-							href="/"
-							aria-label="Home"
-							className="lh-no-drag flex h-9 shrink-0 items-center gap-2 rounded-md px-2 transition-colors hover:bg-accent hover:text-accent-foreground dark:hover:bg-accent/50"
+						<Hint
+							// Kept (owner, subtlety round 2026-09-25) but to the RIGHT
+							// of the logo, carrying its real shortcut: ⌘G jumps to
+							// the graph view (keyboard-shortcuts routes it to "/",
+							// the same destination as this logo).
+							label="Home"
+							action="jump-graph"
+							side="right"
 						>
-							<LhMark className="size-6" />
-							<span className="font-ui text-xs font-bold tracking-wider text-foreground">
-								UP<span className="text-success">SOLVE</span>
-							</span>
-							<span className="rounded border border-error/40 bg-error/15 px-1.5 py-0.5 font-ui text-[9px] font-semibold uppercase tracking-widest text-error">
-								LEARN
-							</span>
-						</Link>
-					</Hint>
-					<Hint label="Close sidebar" action="toggle-sidebar">
-						<Button
-							variant="ghost"
-							size="icon"
-							aria-label="Close sidebar"
-							onClick={toggle}
-							className="lh-no-drag"
-						>
-							<PanelLeftCloseIcon className="size-4" />
-						</Button>
-					</Hint>
-				</div>
+							<Link
+								href="/"
+								aria-label="Home"
+								onClick={closeOnMobileNavigate}
+								className="lh-no-drag flex h-9 shrink-0 items-center gap-2 rounded-md px-2 transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:ring-1 focus-visible:ring-ring dark:hover:bg-accent/50"
+							>
+								<LhMark className="size-6" />
+								<span className="font-ui text-xs font-bold tracking-wider text-foreground">
+									UP<span className="text-success">SOLVE</span>
+								</span>
+								<span className="rounded border border-error/40 bg-error/15 px-1.5 py-0.5 font-ui text-[9px] font-semibold uppercase tracking-widest text-error">
+									LEARN
+								</span>
+							</Link>
+						</Hint>
+						<Hint label="Close sidebar" action="toggle-sidebar">
+							<Button
+								variant="ghost"
+								size="icon"
+								aria-label="Close sidebar"
+								onClick={toggle}
+								className="lh-no-drag focus-visible:ring-1 focus-visible:ring-ring"
+							>
+								<PanelLeftCloseIcon className="size-4" aria-hidden="true" />
+							</Button>
+						</Hint>
+					</div>
 
-				{/* Core doors always lead explicit plugin sidebar placements. */}
-				<PluginSidebarActions>
-					<button
-						type="button"
-						data-testid="new-session"
-						title="Teaching (Socratic Tutor)"
-						onClick={() => void newSession()}
-						className="flex min-w-0 w-full items-center gap-1.5 rounded-none border border-success/45 bg-success/10 px-2.5 py-2 text-xs font-medium uppercase tracking-wider text-success transition-[background-color,border-color,transform,box-shadow] duration-150 ease-[var(--ease-arrival)] hover:-translate-y-px hover:border-success hover:bg-success/20 hover:shadow-[var(--shadow-lift)] active:translate-y-0"
-					>
-						<PlusIcon className="size-3.5 shrink-0" />
-						<span className="min-w-0 flex-1 truncate text-left">Teaching</span>
-						<span className="rounded-none border border-success/35 bg-success/20 px-1.5 py-0.5 text-[9px] font-semibold tracking-widest text-success">
-							SOCRATIC
-						</span>
-						<span className="sr-only">create a new teaching session</span>
-					</button>
-					<button
-						type="button"
-						data-testid="new-session-practice"
-						title="Practice"
-						onClick={() => router.push("/chat/new?mode=practice")}
-						className="flex min-w-0 w-full items-center gap-1.5 rounded-none border border-error/45 bg-error/10 px-2.5 py-2 text-xs font-medium uppercase tracking-wider text-error transition-[background-color,border-color,transform,box-shadow] duration-150 ease-[var(--ease-arrival)] hover:-translate-y-px hover:border-error hover:bg-error/20 hover:shadow-[var(--shadow-lift)] active:translate-y-0"
-					>
-						<DumbbellIcon className="size-3.5 shrink-0" />
-						<span className="min-w-0 flex-1 truncate text-left">Practice</span>
-						<span className="rounded-none border border-error/35 bg-error/20 px-1.5 py-0.5 text-[9px] font-semibold tracking-widest text-error">
-							DRILL
-						</span>
-						<span className="sr-only">create a new practice session</span>
-					</button>
-					{!flashcardsActionPlaced && (
+					{/* Core doors always lead explicit plugin sidebar placements. */}
+					<PluginSidebarActions>
 						<button
 							type="button"
-							data-testid="open-flashcards-fallback"
-							title="Flashcards (PDF & FSRS-6)"
-							onClick={() => router.push("/plugins/flashcards/library")}
-							className="flex min-w-0 w-full items-center gap-1.5 rounded-none border border-success/35 bg-card px-2.5 py-2 text-xs font-medium uppercase tracking-wider text-foreground transition-[background-color,border-color,transform,box-shadow] duration-150 ease-[var(--ease-arrival)] hover:-translate-y-px hover:border-success hover:bg-accent hover:shadow-[var(--shadow-lift)] active:translate-y-0"
+							data-testid="new-session"
+							title="Teaching (Socratic Tutor)"
+							onClick={() => void newSession()}
+							className="flex min-w-0 w-full items-center gap-1.5 rounded-none border border-success/45 bg-success/10 px-2.5 py-2 text-xs font-medium uppercase tracking-wider text-success transition-[background-color,border-color,transform,box-shadow] duration-150 ease-[var(--ease-arrival)] hover:-translate-y-px hover:border-success hover:bg-success/20 hover:shadow-[var(--shadow-lift)] focus-visible:ring-1 focus-visible:ring-ring active:translate-y-0"
 						>
-							<LayersIcon className="size-3.5 shrink-0 text-success" />
-							<span className="min-w-0 flex-1 truncate text-left">Flashcards</span>
-							<span className="rounded-none border border-error/40 bg-error/15 px-1.5 py-0.5 text-[9px] font-semibold tracking-widest text-error">
-								PDF + FSRS
+							<PlusIcon className="size-3.5 shrink-0" aria-hidden="true" />
+							<span className="min-w-0 flex-1 truncate text-left">Teaching</span>
+							<span className="shrink-0 rounded-none border border-success/35 bg-success/20 px-1.5 py-0.5 text-[9px] font-semibold tracking-widest text-success">
+								SOCRATIC
 							</span>
+							<span className="sr-only">create a new teaching session</span>
 						</button>
-					)}
-				</PluginSidebarActions>
-
-				<div className="mx-3 mb-2 flex items-center gap-2">
-					<span className="text-xs uppercase tracking-widest text-muted-foreground/70">Sessions</span>
-					<Hint label="Search sessions" action="sessions-search" side="bottom">
-					<span className="relative flex-1">
-						<Input
-							ref={searchRef}
-							data-testid="session-search"
-							value={query}
-							onChange={(e) => {
-								setQuery(e.target.value);
-								// The list reorders under the query every keystroke —
-								// a stale walk index would point at the wrong row.
-								setKbdIndex(null);
+						<button
+							type="button"
+							data-testid="new-session-practice"
+							title="Practice"
+							onClick={() => {
+								closeOnMobileNavigate();
+								router.push("/chat/new?mode=practice");
 							}}
-							// THE SEARCH OWNS THE WALK (owner, 2026-10-10 — the
-							// retired Alt+↑/↓/↵ cycle's successor): ↑/↓ cycle the
-							// filtered rows (wrap), Enter opens the walked row —
-							// or the FIRST match when nothing is walked (the
-							// quick-open pattern) — then blurs (focus returns to
-							// the app per the Enter law; the query stays for
-							// re-searching). Esc leaves the search (owner,
-							// keyboard wave): blur back to normal, and claim the
-							// key so the window Esc chain (dictation / abort)
-							// doesn't also fire.
-							onKeyDown={(e) => {
-								if (e.key === "Escape") {
-									if (!interactions.isElementEligible(e.currentTarget)) return;
-									interactions.claimEscape(e);
-									e.stopPropagation();
-									e.currentTarget.blur();
-									return;
-								}
-								// Modified keys belong to the surface (⇧↵ etc.).
-								if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
-								const n = shown?.length ?? 0;
-								if (n === 0) return;
-								if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-									// The rows move, not the caret.
-									e.preventDefault();
-									const dir = e.key === "ArrowDown" ? 1 : -1;
-									setKbdIndex((i) =>
-										i === null || i >= n ? (dir === 1 ? 0 : n - 1) : (i + dir + n) % n,
-										);
-									return;
-								}
-								if (e.key === "Enter") {
-									const target = shown![kbdIndex !== null && kbdIndex < n ? kbdIndex : 0];
-									if (!target) return;
-									e.preventDefault();
-									router.push(`/chat/${target.id}`);
-									setKbdIndex(null);
-									e.currentTarget.blur();
-								}
-							}}
-							placeholder="Search…"
-							aria-label="Search sessions"
-							className="h-6 rounded-sm border-border bg-background pl-6 pr-6 text-xs placeholder:text-muted-foreground/60"
-						/>
-						<SearchIcon className="pointer-events-none absolute left-1.5 top-1/2 size-3 -translate-y-1/2 text-muted-foreground/70" />
-						{query !== "" && (
+							className="flex min-w-0 w-full items-center gap-1.5 rounded-none border border-error/45 bg-error/10 px-2.5 py-2 text-xs font-medium uppercase tracking-wider text-error transition-[background-color,border-color,transform,box-shadow] duration-150 ease-[var(--ease-arrival)] hover:-translate-y-px hover:border-error hover:bg-error/20 hover:shadow-[var(--shadow-lift)] focus-visible:ring-1 focus-visible:ring-ring active:translate-y-0"
+						>
+							<DumbbellIcon className="size-3.5 shrink-0" aria-hidden="true" />
+							<span className="min-w-0 flex-1 truncate text-left">Practice</span>
+							<span className="shrink-0 rounded-none border border-error/35 bg-error/20 px-1.5 py-0.5 text-[9px] font-semibold tracking-widest text-error">
+								DRILL
+							</span>
+							<span className="sr-only">create a new practice session</span>
+						</button>
+						{!flashcardsActionPlaced && (
 							<button
 								type="button"
-								data-testid="session-search-clear"
-								aria-label="Clear search"
+								data-testid="open-flashcards-fallback"
+								title="Flashcards (PDF & FSRS-6)"
 								onClick={() => {
-									setQuery("");
-									// The list is back to full — a stale walk index
-									// would point at an arbitrary row.
-									setKbdIndex(null);
-									// Back to the box: clearing is usually step one of
-									// a new search, not the end of it.
-									searchRef.current?.focus();
+									closeOnMobileNavigate();
+									router.push("/plugins/flashcards/library");
 								}}
-								className="absolute right-1 top-1/2 flex size-4 -translate-y-1/2 items-center justify-center rounded-xs text-muted-foreground/70 transition-colors hover:text-foreground focus-visible:text-foreground"
+								className="flex min-w-0 w-full items-center gap-1.5 rounded-none border border-success/35 bg-card px-2.5 py-2 text-xs font-medium uppercase tracking-wider text-foreground transition-[background-color,border-color,transform,box-shadow] duration-150 ease-[var(--ease-arrival)] hover:-translate-y-px hover:border-success hover:bg-accent hover:shadow-[var(--shadow-lift)] focus-visible:ring-1 focus-visible:ring-ring active:translate-y-0"
 							>
-								<XIcon className="size-3" aria-hidden />
+								<LayersIcon className="size-3.5 shrink-0 text-success" aria-hidden="true" />
+								<span className="min-w-0 flex-1 truncate text-left">Flashcards</span>
+								<span className="shrink-0 rounded-none border border-error/40 bg-error/15 px-1.5 py-0.5 text-[9px] font-semibold tracking-widest text-error">
+									PDF + FSRS
+								</span>
 							</button>
 						)}
-					</span>
-					</Hint>
-				</div>
+					</PluginSidebarActions>
 
-				{/* The three-way filter, HEADING THE LIST (owner round 8b,
+					<div className="mx-3 mb-2 flex items-center gap-2">
+						<span className="shrink-0 text-xs uppercase tracking-widest text-muted-foreground/70">Sessions</span>
+						<Hint label="Search sessions" action="sessions-search" side="bottom">
+							<span className="relative min-w-0 flex-1">
+								<Input
+									ref={searchRef}
+									data-testid="session-search"
+									value={query}
+									onChange={(e) => {
+										setQuery(e.target.value);
+										// The list reorders under the query every keystroke —
+										// a stale walk index would point at the wrong row.
+										setKbdIndex(null);
+									}}
+									// THE SEARCH OWNS THE WALK (owner, 2026-10-10 — the
+									// retired Alt+↑/↓/↵ cycle's successor): ↑/↓ cycle the
+									// filtered rows (wrap), Enter opens the walked row —
+									// or the FIRST match when nothing is walked (the
+									// quick-open pattern) — then blurs (focus returns to
+									// the app per the Enter law; the query stays for
+									// re-searching). Esc leaves the search (owner,
+									// keyboard wave): blur back to normal, and claim the
+									// key so the window Esc chain (dictation / abort)
+									// doesn't also fire.
+									onKeyDown={(e) => {
+										if (e.key === "Escape") {
+											if (!interactions.isElementEligible(e.currentTarget)) return;
+											interactions.claimEscape(e);
+											e.stopPropagation();
+											e.currentTarget.blur();
+											return;
+										}
+										// Modified keys belong to the surface (⇧↵ etc.).
+										if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+										const n = shown?.length ?? 0;
+										if (n === 0) return;
+										if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+											// The rows move, not the caret.
+											e.preventDefault();
+											const dir = e.key === "ArrowDown" ? 1 : -1;
+											setKbdIndex((i) =>
+												i === null || i >= n ? (dir === 1 ? 0 : n - 1) : (i + dir + n) % n,
+											);
+											return;
+										}
+										if (e.key === "Enter") {
+											const target = shown![kbdIndex !== null && kbdIndex < n ? kbdIndex : 0];
+											if (!target) return;
+											e.preventDefault();
+											closeOnMobileNavigate();
+											router.push(`/chat/${target.id}`);
+											setKbdIndex(null);
+											e.currentTarget.blur();
+										}
+									}}
+									placeholder="Search…"
+									aria-label="Search sessions"
+									className="h-6 rounded-sm border-border bg-background pl-6 pr-6 text-xs placeholder:text-muted-foreground/60 focus-visible:ring-1 focus-visible:ring-ring"
+								/>
+								<SearchIcon className="pointer-events-none absolute left-1.5 top-1/2 size-3 -translate-y-1/2 text-muted-foreground/70" aria-hidden="true" />
+								{query !== "" && (
+									<button
+										type="button"
+										data-testid="session-search-clear"
+										aria-label="Clear search"
+										onClick={() => {
+											setQuery("");
+											// The list is back to full — a stale walk index
+											// would point at an arbitrary row.
+											setKbdIndex(null);
+											// Back to the box: clearing is usually step one of
+											// a new search, not the end of it.
+											searchRef.current?.focus();
+										}}
+										className="absolute right-1 top-1/2 flex size-4 -translate-y-1/2 items-center justify-center rounded-xs text-muted-foreground/70 transition-colors hover:text-foreground focus-visible:text-foreground focus-visible:ring-1 focus-visible:ring-ring"
+									>
+										<XIcon className="size-3" aria-hidden />
+									</button>
+								)}
+							</span>
+						</Hint>
+					</div>
+
+					{/* The three-way filter, HEADING THE LIST (owner round 8b,
 				    2026-10-05 — moved below the search): it scopes what the
 				    list shows, so it sits directly above it as a caption row;
 				    search stays the top muscle-memory target. Order: Teaching /
 				    Practice / All — the real modes first, "All" as the escape
 				    hatch on the right, mirroring the create-buttons above.
 				    Persisted client-side. */}
-				<div className="mx-3 flex items-center gap-0.5 rounded-md border border-border/60 bg-background p-0.5" data-testid="session-kind-filter">
-					{(["teach", "practice", "all"] as const).map((f) => (
-						<button
-							key={f}
-							type="button"
-							data-testid={`kind-filter-${f}`}
-							onClick={() => setFilter(f)}
-							className={cn(
-								"flex-1 rounded-sm px-2 py-1 text-[11px] uppercase tracking-wider transition-colors",
-								kindFilter === f
-									? f === "teach"
-										? "bg-success/20 text-success font-medium"
-										: f === "practice"
-											? "bg-error/20 text-error font-medium"
-											: "bg-accent text-foreground font-medium"
-									: "text-muted-foreground hover:text-foreground",
-							)}
-						>
-							{f === "teach" ? "Teaching" : f === "all" ? "All" : "Practice"}
-						</button>
-					))}
-				</div>
+					<div
+						role="group"
+						aria-label="Filter sessions"
+						className="mx-3 flex items-center gap-0.5 rounded-md border border-border/60 bg-background p-0.5"
+						data-testid="session-kind-filter"
+					>
+						{(["teach", "practice", "all"] as const).map((f) => (
+							<button
+								key={f}
+								type="button"
+								data-testid={`kind-filter-${f}`}
+								aria-pressed={kindFilter === f}
+								onClick={() => setFilter(f)}
+								className={cn(
+									"flex-1 rounded-sm px-2 py-1 text-[11px] uppercase tracking-wider transition-colors focus-visible:ring-1 focus-visible:ring-ring",
+									kindFilter === f
+										? f === "teach"
+											? "bg-success/20 text-success font-medium"
+											: f === "practice"
+												? "bg-error/20 text-error font-medium"
+												: "bg-accent text-foreground font-medium"
+										: "text-muted-foreground hover:text-foreground",
+								)}
+							>
+								{f === "teach" ? "Teaching" : f === "all" ? "All" : "Practice"}
+							</button>
+						))}
+					</div>
 
-				<div ref={listRef} className="flex-1 overflow-y-auto p-2">
-					{shown === null ? (
-						<div className="px-2 py-4 text-xs text-muted-foreground">Loading…</div>
-					) : shown.length === 0 ? (
-						<div className="px-2 py-4 text-xs text-muted-foreground">
-							{query.trim() ? "No sessions match." : "No sessions yet."}
+					{renameError && (
+						<div
+							role="alert"
+							data-testid="sidebar-rename-error"
+							className="mx-3 mt-2 flex items-start justify-between gap-2 rounded-sm border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-xs text-foreground"
+						>
+							<span className="min-w-0 flex-1 break-words">{renameError}</span>
+							<button
+								type="button"
+								aria-label="Dismiss rename error"
+								onClick={() => setRenameError("")}
+								className="shrink-0 text-muted-foreground hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring"
+							>
+								<XIcon className="size-3" aria-hidden="true" />
+							</button>
 						</div>
-					) : (
-						shown.map((c, i) =>
-							renamingId === c.id ? (
-								<RenameRow
-									key={c.id}
-									chat={c}
-									onCommit={(next) => void commitRename(c.id, next)}
-									onCancel={() => setRenamingId(null)}
-								/>
-							) : (
-								<SessionRow
-									key={c.id}
-									chat={c}
-									active={pathname === `/chat/${c.id}`}
-									kbdSelected={i === kbdIndex}
-									onOpen={() => {
-										setKbdIndex(null);
-										router.push(`/chat/${c.id}`);
-									}}
-									onContextMenu={(e) => openContext(e, c)}
-								/>
-							),
-						)
 					)}
-				</div>
+
+					<div ref={listRef} className="flex-1 overflow-y-auto p-2">
+						{shown === null ? (
+							<div className="px-2 py-4 text-xs text-muted-foreground">Loading…</div>
+						) : shown.length === 0 && loadError ? (
+							<div
+								role="alert"
+								data-testid="sidebar-load-error"
+								className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-xs text-foreground"
+							>
+								<span>Couldn’t load sessions.</span>
+								<button
+									type="button"
+									data-testid="sidebar-load-retry"
+									onClick={() => void refresh()}
+									className="underline underline-offset-2 focus-visible:ring-1 focus-visible:ring-ring"
+								>
+									Retry
+								</button>
+							</div>
+						) : shown.length === 0 ? (
+							<div className="px-2 py-4 text-xs text-muted-foreground">
+								{query.trim() ? "No sessions match." : "No sessions yet."}
+							</div>
+						) : (
+							shown.map((c, i) =>
+								renamingId === c.id ? (
+									<RenameRow
+										key={c.id}
+										chat={c}
+										onCommit={(next) => void commitRename(c.id, next)}
+										onCancel={() => setRenamingId(null)}
+									/>
+								) : (
+									<SessionRow
+										key={c.id}
+										chat={c}
+										active={pathname === `/chat/${c.id}`}
+										kbdSelected={i === kbdIndex}
+										onOpen={() => {
+											setKbdIndex(null);
+											closeOnMobileNavigate();
+											router.push(`/chat/${c.id}`);
+										}}
+										onContextMenu={(e) => openContext(e, c)}
+									/>
+								),
+							)
+						)}
+					</div>
 
 					{/* Background agents (owner, sidebar round): the section is
 					    ALWAYS here — empty means empty (the header sits alone); it
@@ -912,9 +1025,9 @@ function SessionsSidebar() {
 								type="button"
 								onClick={() => openSettings()}
 								data-testid="settings-entry"
-								className="flex items-center gap-1.5 rounded-md px-2 py-1.5 text-xs uppercase tracking-wider text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+								className="flex items-center gap-1.5 rounded-md px-2 py-1.5 text-xs uppercase tracking-wider text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring"
 							>
-								<SettingsIcon className="size-3" />
+								<SettingsIcon className="size-3" aria-hidden="true" />
 								Settings
 							</button>
 						</Hint>
@@ -947,7 +1060,7 @@ function SessionsSidebar() {
 								setRenamingId(ctxChatId);
 								setCtxChatId(null);
 							}}
-							className="flex items-center rounded-lg px-2.5 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
+							className="flex items-center rounded-lg px-2.5 py-1.5 text-left text-foreground transition-colors hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring"
 						>
 							Rename
 						</button>
@@ -963,13 +1076,13 @@ function SessionsSidebar() {
 								const chatId = ctxChatId;
 								setCtxChatId(null);
 								const a = document.createElement("a");
-								a.href = `/api/chats/${chatId}/markdown`;
+								a.href = `/api/chats/${encodeURIComponent(chatId)}/markdown`;
 								a.download = ""; // the route's filename wins
 								document.body.appendChild(a);
 								a.click();
 								a.remove();
 							}}
-							className="flex items-center rounded-lg px-2.5 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
+							className="flex items-center rounded-lg px-2.5 py-1.5 text-left text-foreground transition-colors hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring"
 						>
 							Export as Markdown…
 						</button>
@@ -981,7 +1094,7 @@ function SessionsSidebar() {
 								if (target) setDeleting(target);
 								setCtxChatId(null);
 							}}
-							className="flex items-center rounded-lg px-2.5 py-1.5 text-left text-muted-foreground/80 transition-colors hover:bg-accent hover:text-foreground"
+							className="flex items-center rounded-lg px-2.5 py-1.5 text-left text-muted-foreground/80 transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring"
 						>
 							Delete…
 						</button>
@@ -998,6 +1111,7 @@ function SessionsSidebar() {
 					onDeleted={onDeleted}
 				/>
 			</aside>
+		</>
 	);
 }
 

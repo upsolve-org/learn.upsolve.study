@@ -47,6 +47,81 @@ import { dispatchPluginActionShortcut, pluginShortcutScopeLabel, usePluginShortc
 // spelling here is how the ⌘B bug happened.
 export { kbdEventForAction };
 
+function classifyElementEditability(el: Element, editableBlocked: boolean): "editable" | "blocked" | "neutral" {
+	const tag = el.tagName?.toUpperCase();
+	if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return "editable";
+	const role = el.getAttribute?.("role")?.toLowerCase();
+	if (role === "textbox" || role === "searchbox" || role === "combobox") return "editable";
+	if (!editableBlocked) {
+		const ce = el.getAttribute?.("contenteditable");
+		if (ce !== null && ce !== undefined) {
+			const normalized = ce.toLowerCase();
+			if (normalized === "false") return "blocked";
+			if (normalized === "" || normalized === "true" || normalized === "plaintext-only") return "editable";
+		} else if ((el as HTMLElement).isContentEditable === true) {
+			return "editable";
+		}
+	}
+	return "neutral";
+}
+
+function isNodeEditable(start: EventTarget | null): boolean {
+	let current: Node | null =
+		start && typeof start === "object" && "nodeType" in start ? (start as Node) : null;
+	if (!current) return false;
+	if (current.nodeType === 3 /* TEXT_NODE */) current = current.parentNode;
+	let editableBlocked = false;
+	while (current) {
+		if (current.nodeType === 1 /* ELEMENT_NODE */) {
+			const result = classifyElementEditability(current as Element, editableBlocked);
+			if (result === "editable") return true;
+			if (result === "blocked") editableBlocked = true;
+		} else if (current.nodeType === 11 /* DOCUMENT_FRAGMENT_NODE / ShadowRoot */) {
+			editableBlocked = true;
+		}
+		if (current.parentNode) {
+			current = current.parentNode;
+		} else if ("host" in current && (current as ShadowRoot).host) {
+			editableBlocked = true;
+			current = (current as ShadowRoot).host;
+		} else {
+			current = null;
+		}
+	}
+	return false;
+}
+
+/**
+ * Deeper typing-surface guard layered on top of core `isTypingSurface`:
+ * catches nested elements / text nodes inside `contentEditable` subtrees,
+ * `contenteditable="plaintext-only"` / boolean `contenteditable`, ARIA
+ * textboxes/comboboxes, and inputs/editors encapsulated inside Shadow DOM
+ * via `event.composedPath()`, while respecting `contenteditable="false"`
+ * islands and ShadowRoot boundaries.
+ */
+export function isEditableEventTarget(
+	e: Pick<KeyboardEvent, "target"> & { composedPath?: () => EventTarget[] },
+): boolean {
+	const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+	if (path.length > 0) {
+		let editableBlocked = false;
+		for (const entry of path) {
+			if (!entry || typeof entry !== "object" || !("nodeType" in entry)) continue;
+			const node = entry as Node;
+			if (node.nodeType === 11 /* DOCUMENT_FRAGMENT_NODE / ShadowRoot */) {
+				editableBlocked = true;
+				continue;
+			}
+			if (node.nodeType !== 1 /* ELEMENT_NODE */) continue;
+			const result = classifyElementEditability(node as Element, editableBlocked);
+			if (result === "editable") return true;
+			if (result === "blocked") editableBlocked = true;
+		}
+		return isNodeEditable(path[0] ?? null);
+	}
+	return isNodeEditable(e.target);
+}
+
 export function KeyboardShortcuts() {
 	const router = useRouter();
 	const [cheatOpen, setCheatOpen] = useState(false);
@@ -110,14 +185,15 @@ export function KeyboardShortcuts() {
 			}
 
 			// ── Registry dispatch. Leaf editors/rebinding keep their claims.
-			if (e.defaultPrevented) return;
+			if (e.defaultPrevented || e.repeat || e.getModifierState?.("AltGraph")) return;
+			// The input guard: inside a typing surface (including nested
+			// contentEditable nodes and Shadow DOM inputs) only mod/alt combos
+			// fire (they never type a character). Bare keys — "?" and F2
+			// included — pass through so the field keeps them. Tab already
+			// returned above.
+			if ((isTypingSurface(e) || isEditableEventTarget(e)) && !(e.metaKey || e.ctrlKey || e.altKey)) return;
 			const action = actionForBinding(eventBinding(e));
 			if (!action) { dispatchPluginActionShortcut(e, manager, controller); return; }
-
-			// The input guard: inside a typing surface only mod/alt combos
-			// fire (they never type a character). Bare keys — "?" included —
-			// pass through so the field keeps them. Tab already returned above.
-			if (isTypingSurface(e) && !(e.metaKey || e.ctrlKey || e.altKey)) return;
 
 			// Dispatch: global commands we own run here; surface commands
 			// ride the window event for the mounted surface to catch.
@@ -179,16 +255,23 @@ function CheatSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
 		<HostDialog open={open} onClose={() => { onClose(); return "closed"; }} aria-labelledby={headingId}
 			backdropProps={{
 				"data-testid": "cheat-sheet",
-				className: "fixed inset-0 z-50 flex items-center justify-center bg-black/50",
+				className: "fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4",
 			}}
 			frame={<div
-				className="max-h-[80vh] w-full max-w-[36rem] overflow-y-auto rounded-xl border bg-card p-5 shadow-2xl"
+				className="max-h-[80dvh] w-full max-w-[36rem] overflow-y-auto rounded-xl border bg-card p-4 shadow-2xl sm:p-5"
 				onClick={(e) => e.stopPropagation()}
 			/>}
 		>
-				<div className="mb-4 flex items-baseline justify-between">
+				<div className="mb-4 flex items-center justify-between gap-2">
 					<span id={headingId} role="heading" aria-level={2} className="text-sm font-medium text-card-foreground">Keyboard shortcuts</span>
-					<span className="text-xs text-muted-foreground">Esc to close</span>
+					<button
+						type="button"
+						onClick={onClose}
+						aria-label="Close keyboard shortcuts"
+						className="shrink-0 rounded-sm px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring"
+					>
+						Esc to close
+					</button>
 				</div>
 				{scopes.map((scope) => {
 					const actions = KEYBOARD_ACTIONS.filter((a) => a.scope === scope);
@@ -200,9 +283,9 @@ function CheatSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
 							</div>
 							<div className="flex flex-col gap-1">
 								{actions.map((a) => (
-									<div key={a.id} className="flex items-center justify-between gap-4 text-sm">
-										<span className="text-muted-foreground">{a.label}</span>
-										<kbd className="rounded-md border border-border bg-background px-1.5 py-0.5 font-mono text-xs text-card-foreground">
+									<div key={a.id} className="flex items-center justify-between gap-3 text-sm">
+										<span className="min-w-0 text-muted-foreground">{a.label}</span>
+										<kbd className="shrink-0 whitespace-nowrap rounded-md border border-border bg-background px-1.5 py-0.5 font-mono text-xs text-card-foreground">
 											{formatBinding(bindingForAction(a.id))}
 										</kbd>
 									</div>
@@ -214,7 +297,7 @@ function CheatSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
 				{[...new Set(pluginRows.map(row => row.pluginId))].map(pluginId => <div key={pluginId} className="mb-4" data-testid={`kbd-cheat-plugin-${pluginId}`}>
 					<div className="mb-1.5 text-xs uppercase tracking-widest text-muted-foreground/70">{pluginRows.find(row => row.pluginId === pluginId)!.pluginName}</div>
 					{pluginRows.filter(row => row.pluginId === pluginId).map(row => <div key={row.id} className="mb-1 text-sm">
-						<div className="flex items-center justify-between gap-4"><span className="text-muted-foreground">{row.name}</span><kbd className="rounded-md border border-border bg-background px-1.5 py-0.5 font-mono text-xs text-card-foreground">{row.binding ? formatBinding(row.binding) : "Unbound"}</kbd></div>
+						<div className="flex items-center justify-between gap-3"><span className="min-w-0 text-muted-foreground">{row.name}</span><kbd className="shrink-0 whitespace-nowrap rounded-md border border-border bg-background px-1.5 py-0.5 font-mono text-xs text-card-foreground">{row.binding ? formatBinding(row.binding) : "Unbound"}</kbd></div>
 						<div className="text-xs text-muted-foreground/70">{pluginShortcutScopeLabel(row)}{row.reason ? ` · Inactive: ${row.reason}` : ""}</div>
 					</div>)}
 				</div>)}
