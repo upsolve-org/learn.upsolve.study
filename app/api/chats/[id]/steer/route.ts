@@ -13,24 +13,63 @@
 import { ChatInputError, parseUserSteerInput } from "@/src/core";
 import { getChat, prepareAndSteerChat, ownerScoped } from "@/src/server";
 
+export const dynamic = "force-dynamic";
+
+const CHAT_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const SECURITY_HEADERS = {
+	"Cache-Control": "private, no-store",
+	"X-Content-Type-Options": "nosniff",
+};
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 async function POSTHandler(request: Request, ctx: { params: Promise<{ id: string }> }): Promise<Response> {
 	const { id } = await ctx.params;
-	if (!(await getChat(id))) return Response.json({ error: "unknown chat" }, { status: 404 });
+	if (!CHAT_ID.test(id)) {
+		return Response.json({ error: "Invalid chat id" }, { status: 400, headers: SECURITY_HEADERS });
+	}
+	if (!(await getChat(id))) {
+		return Response.json({ error: "unknown chat" }, { status: 404, headers: SECURITY_HEADERS });
+	}
+	let body: unknown;
+	try {
+		body = await request.json();
+	} catch {
+		return Response.json({ error: "Invalid JSON body" }, { status: 400, headers: SECURITY_HEADERS });
+	}
+	if (!isPlainObject(body)) {
+		return Response.json(
+			{ error: "Request body must be a JSON object" },
+			{ status: 400, headers: SECURITY_HEADERS },
+		);
+	}
 	let input;
 	try {
-		const body = (await request.json()) as { input?: unknown };
-		input = parseUserSteerInput(body?.input);
+		input = parseUserSteerInput(body.input);
 	} catch (err) {
-		if (err instanceof ChatInputError) return Response.json({ error: err.message }, { status: 400 });
+		if (err instanceof ChatInputError) {
+			return Response.json({ error: err.message }, { status: 400, headers: SECURITY_HEADERS });
+		}
 		throw err;
 	}
 	try {
 		const result = await prepareAndSteerChat(id, input);
-		if (result === "stale") return Response.json({ code: "submission-stale", error: "The live submission target changed. Your input has been kept." }, { status: 412 });
-		if (result === "settled") return Response.json({ error: "no live turn to steer" }, { status: 409 });
-		return Response.json({ ok: true });
+		if (result === "stale") {
+			return Response.json(
+				{ code: "submission-stale", error: "The live submission target changed. Your input has been kept." },
+				{ status: 412, headers: SECURITY_HEADERS },
+			);
+		}
+		if (result === "settled") {
+			return Response.json({ error: "no live turn to steer" }, { status: 409, headers: SECURITY_HEADERS });
+		}
+		return Response.json({ ok: true }, { headers: SECURITY_HEADERS });
 	} catch (err) {
-		if (err instanceof ChatInputError) return Response.json({ error: err.message }, { status: 400 });
+		if (err instanceof ChatInputError) {
+			return Response.json({ error: err.message }, { status: 400, headers: SECURITY_HEADERS });
+		}
 		throw err;
 	}
 }

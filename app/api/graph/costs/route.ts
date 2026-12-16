@@ -14,8 +14,13 @@ import { graphCosts, ownerScoped } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
-async function GETHandler() {
-	return Response.json(await graphCosts());
+const SECURITY_HEADERS = {
+	"Cache-Control": "private, no-store",
+	"X-Content-Type-Options": "nosniff",
+};
+
+async function GETHandler(_request?: Request) {
+	return Response.json(await graphCosts(), { headers: SECURITY_HEADERS });
 }
 
 // Tenancy: the body runs inside the caller's owner scope.

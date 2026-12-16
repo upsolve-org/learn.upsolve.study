@@ -19,42 +19,67 @@
  */
 import { abortExtraction, abortJob, abortPluginWorkerActivity, abortTurn, ownerScoped } from "@/src/server";
 
+export const dynamic = "force-dynamic";
+
+const ABORT_ID = /^[A-Za-z0-9:_-]{1,256}$/;
+const SECURITY_HEADERS = {
+	"Cache-Control": "private, no-store",
+	"X-Content-Type-Options": "nosniff",
+};
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 async function POSTHandler(req: Request) {
 	let body: unknown;
 	try {
 		body = await req.json();
 	} catch {
-		return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+		return Response.json({ error: "Invalid JSON body" }, { status: 400, headers: SECURITY_HEADERS });
 	}
-	const { kind, id } = (body ?? {}) as { kind?: string; id?: string };
+	if (!isPlainObject(body)) {
+		return Response.json(
+			{ error: 'Body must be {kind: "job"|"plugin-worker"|"extraction"|"turn", id: string}' },
+			{ status: 400, headers: SECURITY_HEADERS },
+		);
+	}
+	const { kind, id } = body;
 	if ((kind !== "job" && kind !== "plugin-worker" && kind !== "extraction" && kind !== "turn") || typeof id !== "string" || id === "") {
-		return Response.json({ error: 'Body must be {kind: "job"|"plugin-worker"|"extraction"|"turn", id: string}' }, { status: 400 });
+		return Response.json(
+			{ error: 'Body must be {kind: "job"|"plugin-worker"|"extraction"|"turn", id: string}' },
+			{ status: 400, headers: SECURITY_HEADERS },
+		);
 	}
-	if (!/^[A-Za-z0-9:_-]+$/.test(id)) {
-		return Response.json({ error: "Invalid id" }, { status: 400 });
+	if (!ABORT_ID.test(id)) {
+		return Response.json({ error: "Invalid id" }, { status: 400, headers: SECURITY_HEADERS });
 	}
 
 	if (kind === "job") {
 		const outcome = await abortJob(id);
 		if (!outcome.ok) {
 			const status = outcome.reason === "not_found" ? 404 : 409;
-			return Response.json({ ok: false, reason: outcome.reason }, { status });
+			return Response.json({ ok: false, reason: outcome.reason }, { status, headers: SECURITY_HEADERS });
 		}
-		return Response.json({ ok: true });
+		return Response.json({ ok: true }, { headers: SECURITY_HEADERS });
 	}
 	if (kind === "plugin-worker") {
-		if (!abortPluginWorkerActivity(id)) return Response.json({ ok: false, reason: "not_found" }, { status: 404 });
-		return Response.json({ ok: true });
+		if (!abortPluginWorkerActivity(id)) {
+			return Response.json({ ok: false, reason: "not_found" }, { status: 404, headers: SECURITY_HEADERS });
+		}
+		return Response.json({ ok: true }, { headers: SECURITY_HEADERS });
 	}
 	if (kind === "turn") {
 		const outcome = abortTurn(id);
-		if (!outcome.ok) return Response.json({ ok: false, reason: outcome.reason }, { status: 409 });
-		return Response.json({ ok: true });
+		if (!outcome.ok) {
+			return Response.json({ ok: false, reason: outcome.reason }, { status: 409, headers: SECURITY_HEADERS });
+		}
+		return Response.json({ ok: true }, { headers: SECURITY_HEADERS });
 	}
 	// kind === "extraction": true cancellation; idempotent (nothing in
 	// flight is success — same dock outcome)
 	abortExtraction(id);
-	return Response.json({ ok: true });
+	return Response.json({ ok: true }, { headers: SECURITY_HEADERS });
 }
 
 // Tenancy: the body runs inside the caller's owner scope.

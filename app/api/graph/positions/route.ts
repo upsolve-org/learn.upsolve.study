@@ -13,14 +13,26 @@ import { commitPositions, ownerScoped } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
+const SECURITY_HEADERS = {
+	"Cache-Control": "private, no-store",
+	"X-Content-Type-Options": "nosniff",
+};
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 async function PUTHandler(request: Request) {
 	let body: unknown;
 	try {
 		body = await request.json();
 	} catch {
-		return Response.json({ error: "invalid JSON body" }, { status: 400 });
+		return Response.json({ error: "invalid JSON body" }, { status: 400, headers: SECURITY_HEADERS });
 	}
-	return Response.json({ positions: await commitPositions(body) });
+	if (!isPlainObject(body)) {
+		return Response.json({ error: "Request body must be a JSON object" }, { status: 400, headers: SECURITY_HEADERS });
+	}
+	return Response.json({ positions: await commitPositions(body) }, { headers: SECURITY_HEADERS });
 }
 
 // Tenancy: the body runs inside the caller's owner scope.
