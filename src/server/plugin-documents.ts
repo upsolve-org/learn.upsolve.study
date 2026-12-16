@@ -8,8 +8,22 @@ export const MAX_DOCUMENT_FILE_BYTES = 25 * 1024 * 1024;
 export const MAX_DOCUMENT_MARKDOWN_BYTES = 2 * 1024 * 1024;
 export const MAX_DOCUMENT_PDF_PAGES = 1000;
 const PDF_MAGIC = [0x25, 0x50, 0x44, 0x46, 0x2d];
+const MAX_DOCUMENT_NAME_LENGTH = 255;
 // oxlint-disable-next-line no-control-regex
 const CONTROL = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/;
+
+function safeDocumentName(raw: string): string {
+	const base = raw.split(/[/\\]/).pop() ?? "";
+	let cleaned = "";
+	for (const ch of base) {
+		const code = ch.charCodeAt(0);
+		if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) continue;
+		cleaned += ch;
+		if (cleaned.length >= MAX_DOCUMENT_NAME_LENGTH) break;
+	}
+	if (!cleaned.trim() || cleaned === "." || cleaned === "..") return "document";
+	return cleaned;
+}
 
 /** Pure upload conversion only: no learning, provider, or storage services.
  * Compose ONE instance process-wide. The fail-fast slot covers body reading,
@@ -38,12 +52,17 @@ export function createPluginDocumentConverter(deps: { convertPdf?: typeof conver
 					throw new PluginHostError(400, "Upload exactly one file in the file field.");
 				}
 				const file = entry[1];
+				const name = safeDocumentName(file.name);
 				if (file.size > MAX_DOCUMENT_FILE_BYTES) throw new PluginHostError(413, "Too big. Max 25 MiB.");
 				const bytes = new Uint8Array(await file.arrayBuffer());
 				signal.throwIfAborted();
+				if (bytes.byteLength > MAX_DOCUMENT_FILE_BYTES) throw new PluginHostError(413, "Too big. Max 25 MiB.");
 				let markdown: string;
 				const notices: string[] = [];
-				if (PDF_MAGIC.every((byte, i) => bytes[i] === byte) || /\.pdf$/i.test(file.name)) {
+				const isPdf = (bytes.byteLength >= PDF_MAGIC.length && PDF_MAGIC.every((byte, i) => bytes[i] === byte))
+					|| /\.pdf$/i.test(name);
+				if (isPdf) {
+					if (bytes.byteLength === 0) throw new PluginHostError(400, "Could not open this PDF.");
 					// Await the actual converter, never an abort race: its promise includes
 					// loading-task destruction, which must settle before releasing busy.
 					let pdf;
@@ -63,6 +82,10 @@ export function createPluginDocumentConverter(deps: { convertPdf?: typeof conver
 					notices.push("PDF text extraction may contain errors; check the result against the original.");
 					if (skipped) notices.push(`Skipped ${skipped} image-only ${skipped === 1 ? "page" : "pages"}; OCR is not supported.`);
 				} else {
+					if (bytes.byteLength === 0) throw new PluginHostError(400, "This document contains no text.");
+					if (bytes.byteLength > MAX_DOCUMENT_MARKDOWN_BYTES + 3) {
+						throw new PluginHostError(413, "Converted Markdown is too large. Max 2 MiB.");
+					}
 					try { markdown = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
 					catch { throw new PluginHostError(400, "This document is not valid UTF-8 text."); }
 					if (CONTROL.test(markdown)) throw new PluginHostError(400, "This document contains binary or control characters, not supported text.");
@@ -72,7 +95,7 @@ export function createPluginDocumentConverter(deps: { convertPdf?: typeof conver
 				if (new TextEncoder().encode(markdown).byteLength > MAX_DOCUMENT_MARKDOWN_BYTES) {
 					throw new PluginHostError(413, "Converted Markdown is too large. Max 2 MiB.");
 				}
-				return { name: file.name, markdown, notices };
+				return { name, markdown, notices };
 			} finally { busy = false; }
 		},
 	};

@@ -4,6 +4,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { PLUGIN_ID_PATTERN, parsePluginManifest } from "../core/plugins.ts";
+import { hostedMode } from "../core/hosted.ts";
+import { currentOwnerId } from "../core/owner-scope.ts";
 import { validatePluginSchema } from "../core/plugin-validation.ts";
 import { createPluginQuestionParameters, preparePluginQuestionType } from "../core/plugin-questions.ts";
 import type { PluginQuestionVariant } from "../core/plugin-questions.ts";
@@ -92,10 +94,21 @@ interface Package {
 	contributionWarning?: string;
 }
 interface State { version: 1; enabled: Record<string, boolean> }
+export const MAX_PLUGIN_ID_LENGTH = 128;
+export const MAX_PLUGIN_OPERATION_LENGTH = 128;
+export const MAX_PLUGIN_ASSET_SEGMENTS = 32;
+export const MAX_PLUGIN_SEGMENT_LENGTH = 255;
+export const MAX_PLUGIN_ASSET_BYTES = 16 * 1024 * 1024;
+export const MAX_PLUGIN_PACKAGE_BYTES = 64 * 1024 * 1024;
+const MAX_PLUGIN_STATE_BYTES = 1024 * 1024;
+const MAX_PLUGIN_MANIFEST_BYTES = 256 * 1024;
+
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e);
 const exists = (p: string) => { try { fs.lstatSync(p); return true; } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return false; throw e; } };
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const operationId = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
+const RESERVED_OPERATION_NAMES = new Set(["__proto__", "constructor", "prototype"]);
+const WINDOWS_RESERVED_SEGMENT = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 // Common native provider subset: no punctuation, leading digit, or >64-char names.
 const nativeToolName = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
 const agentKinds: readonly PluginAgentKind[] = ["prober", "teacher", "practice"];
@@ -103,16 +116,68 @@ function targets(agents: PluginAgentKind[]): Set<PluginAgentKind> {
 	if (!Array.isArray(agents) || !agents.length || !agents.every(agent => agentKinds.includes(agent))) throw new Error("Plugin contributions require explicit nonempty prober/teacher/practice targets");
 	return new Set(agents);
 }
-const safeSegment = (p: string) => /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(p);
+export function isValidPluginId(id: unknown): id is string {
+	return typeof id === "string" && id.length > 0 && id.length <= MAX_PLUGIN_ID_LENGTH && PLUGIN_ID_PATTERN.test(id);
+}
+export function isValidPluginOperation(name: unknown): name is string {
+	return typeof name === "string"
+		&& name.length > 0
+		&& name.length <= MAX_PLUGIN_OPERATION_LENGTH
+		&& operationId.test(name)
+		&& !RESERVED_OPERATION_NAMES.has(name);
+}
+export function isSafeAssetSegment(segment: unknown): segment is string {
+	return typeof segment === "string"
+		&& segment.length > 0
+		&& segment.length <= MAX_PLUGIN_SEGMENT_LENGTH
+		&& segment !== "."
+		&& segment !== ".."
+		&& !segment.endsWith(".")
+		&& !WINDOWS_RESERVED_SEGMENT.test(segment)
+		&& /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(segment);
+}
+export function isSafeAssetSegments(segments: unknown): segments is string[] {
+	return Array.isArray(segments)
+		&& segments.length > 0
+		&& segments.length <= MAX_PLUGIN_ASSET_SEGMENTS
+		&& segments.every(isSafeAssetSegment);
+}
+function isStrictlyInside(rootReal: string, targetReal: string): boolean {
+	const rel = path.relative(rootReal, targetReal);
+	return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+function readBoundedFile(filename: string, maxBytes: number): Buffer {
+	const fd = fs.openSync(/* turbopackIgnore: true */ filename, "r");
+	try {
+		const stat = fs.fstatSync(fd);
+		if (!stat.isFile()) throw new Error("Symlinks and non-files are not plugin assets");
+		if (stat.size > maxBytes) throw new Error("Plugin file exceeds maximum allowed size");
+		const chunks: Buffer[] = [];
+		let total = 0;
+		for (;;) {
+			const remaining = maxBytes + 1 - total;
+			const buf = Buffer.alloc(Math.min(64 * 1024, remaining));
+			const bytesRead = fs.readSync(fd, buf, 0, buf.length, null);
+			if (bytesRead === 0) break;
+			total += bytesRead;
+			if (total > maxBytes) throw new Error("Plugin file exceeds maximum allowed size");
+			chunks.push(buf.subarray(0, bytesRead));
+		}
+		return Buffer.concat(chunks, total);
+	} finally {
+		fs.closeSync(fd);
+	}
+}
 
 function readState(filename: string): State {
 	if (!exists(filename)) return { version: 1, enabled: Object.create(null) };
-	if (!fs.lstatSync(filename).isFile() || fs.lstatSync(filename).isSymbolicLink()) throw new Error("Unsafe plugins-state.json");
-	const value: unknown = JSON.parse(fs.readFileSync(/* turbopackIgnore: true */ filename, "utf8"));
+	const stat = fs.lstatSync(filename);
+	if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_PLUGIN_STATE_BYTES) throw new Error("Unsafe plugins-state.json");
+	const value: unknown = JSON.parse(readBoundedFile(filename, MAX_PLUGIN_STATE_BYTES).toString("utf8"));
 	if (!object(value) || value.version !== 1 || !object(value.enabled)) throw new Error("Invalid or unsupported plugins-state.json");
 	const enabled: Record<string, boolean> = Object.create(null);
 	for (const [id, flag] of Object.entries(value.enabled)) {
-		if (!PLUGIN_ID_PATTERN.test(id) || typeof flag !== "boolean") throw new Error("Invalid plugins-state.json enabled entry");
+		if (!isValidPluginId(id) || typeof flag !== "boolean") throw new Error("Invalid plugins-state.json enabled entry");
 		enabled[id] = flag;
 	}
 	return { version: 1, enabled };
@@ -125,18 +190,25 @@ function writeState(filename: string, state: State): void {
 		fs.renameSync(temp, filename);
 	} finally { if (exists(temp)) fs.unlinkSync(temp); }
 }
-function regularFile(root: string, relative: string): string {
+function regularFile(root: string, relative: string, maxBytes = MAX_PLUGIN_ASSET_BYTES): string {
 	const segments = relative.split("/");
-	if (!segments.every(safeSegment)) throw new Error("Invalid plugin file path");
+	if (!isSafeAssetSegments(segments)) throw new Error("Invalid plugin file path");
 	let current = root;
-	if (!fs.lstatSync(root).isDirectory() || fs.lstatSync(root).isSymbolicLink()) throw new Error("Unsafe plugin directory");
-	const realRoot = fs.realpathSync(/* turbopackIgnore: true */ root);
+	const rootStat = fs.lstatSync(root);
+	if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error("Unsafe plugin directory");
+	const realRoot = fs.realpathSync.native(/* turbopackIgnore: true */ root);
 	for (let i = 0; i < segments.length; i++) {
 		current = path.join(current, segments[i]!);
 		const stat = fs.lstatSync(current);
-		if (stat.isSymbolicLink() || (i === segments.length - 1 ? !stat.isFile() : !stat.isDirectory())) throw new Error("Symlinks and non-files are not plugin assets");
-		const real = fs.realpathSync(/* turbopackIgnore: true */ current);
-		if (!real.startsWith(realRoot + path.sep)) throw new Error("Plugin file escapes its package");
+		const isLast = i === segments.length - 1;
+		if (stat.isSymbolicLink() || (isLast ? !stat.isFile() : !stat.isDirectory())) throw new Error("Symlinks and non-files are not plugin assets");
+		const real = fs.realpathSync.native(/* turbopackIgnore: true */ current);
+		if (!isStrictlyInside(realRoot, real)) throw new Error("Plugin file escapes its package");
+		if (isLast) {
+			const targetStat = fs.statSync(real);
+			if (!targetStat.isFile()) throw new Error("Symlinks and non-files are not plugin assets");
+			if (targetStat.size > maxBytes) throw new Error("Plugin file exceeds maximum allowed size");
+		}
 	}
 	return current;
 }
@@ -149,32 +221,59 @@ function snapshot(rootDirectory: string, id: string, appVersion: string, origin:
 	const directory = origin === "core" ? rootDirectory : path.join(/* turbopackIgnore: true */ rootDirectory, "dist");
 	if (!exists(directory)) throw new Error("Missing plugin build: expected dist/manifest.json. Build the plugin into dist/ or install a built package there.");
 	pluginRoot(directory);
+	if (origin === "community") {
+		const realPkgRoot = fs.realpathSync.native(/* turbopackIgnore: true */ rootDirectory);
+		const realDist = fs.realpathSync.native(/* turbopackIgnore: true */ directory);
+		if (!isStrictlyInside(realPkgRoot, realDist)) throw new Error("Unsafe plugin directory");
+	}
 	const files = new Map<string, Buffer>();
-	const manifestBytes = fs.readFileSync(/* turbopackIgnore: true */ regularFile(directory, "manifest.json"));
+	const manifestPath = regularFile(directory, "manifest.json", MAX_PLUGIN_MANIFEST_BYTES);
+	const manifestBytes = readBoundedFile(manifestPath, MAX_PLUGIN_MANIFEST_BYTES);
 	const manifest = Object.freeze(parsePluginManifest(JSON.parse(manifestBytes.toString("utf8")), id, appVersion));
-	function collect(relative: string): void {
+	let totalBytes = 0;
+	function collect(relative: string, depth: number): void {
+		if (depth >= MAX_PLUGIN_ASSET_SEGMENTS) throw new Error("Plugin asset directory nesting exceeds maximum depth");
 		for (const name of fs.readdirSync(/* turbopackIgnore: true */ path.join(/* turbopackIgnore: true */ directory, relative)).sort()) {
-			if (!safeSegment(name) || (!relative && name === "data")) continue;
+			if (!isSafeAssetSegment(name) || name === "data") continue;
 			const file = relative ? `${relative}/${name}` : name;
 			const stat = fs.lstatSync(path.join(directory, file));
 			if (stat.isSymbolicLink()) throw new Error(`Symlinks are not allowed in plugin package files: ${file}`);
 			if (stat.isDirectory()) {
-				if (file === "assets" || file.startsWith("assets/")) collect(file);
-			} else if (stat.isFile()) files.set(file, fs.readFileSync(/* turbopackIgnore: true */ regularFile(directory, file)));
-			else throw new Error(`Invalid plugin file: ${file}`);
+				if (file === "assets" || file.startsWith("assets/")) collect(file, depth + 1);
+			} else if (stat.isFile()) {
+				const filePath = regularFile(directory, file, MAX_PLUGIN_ASSET_BYTES);
+				const bytes = readBoundedFile(filePath, MAX_PLUGIN_ASSET_BYTES);
+				totalBytes += bytes.byteLength;
+				if (totalBytes > MAX_PLUGIN_PACKAGE_BYTES) throw new Error("Plugin package exceeds maximum allowed size");
+				files.set(file, bytes);
+			} else throw new Error(`Invalid plugin file: ${file}`);
 		}
 	}
-	collect("");
+	collect("", 0);
 	for (const entry of [manifest.main, manifest.backend, manifest.styles]) if (entry && !files.has(entry)) throw new Error(`Missing plugin entry: ${entry}`);
 	const hash = createHash("sha256");
 	for (const [file, bytes] of files) { hash.update(`${file.length}:${file}:${bytes.length}:`); hash.update(bytes); }
 	return { rootDirectory, directory, files, info: { id, origin, manifest, enabled: false, status: "disabled", revision: hash.digest("hex") } };
 }
-const mimeTypes: Record<string, string> = {
-	".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8",
-	".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp",
-	".woff": "font/woff", ".woff2": "font/woff2", ".ico": "image/x-icon", ".txt": "text/plain; charset=utf-8",
-};
+const MIME_TYPES: Record<string, string> = Object.assign(Object.create(null), {
+	".js": "text/javascript; charset=utf-8",
+	".mjs": "text/javascript; charset=utf-8",
+	".css": "text/css; charset=utf-8",
+	".json": "application/json; charset=utf-8",
+	".wasm": "application/wasm",
+	".svg": "image/svg+xml",
+	".png": "image/png",
+	".jpg": "image/jpeg",
+	".jpeg": "image/jpeg",
+	".gif": "image/gif",
+	".webp": "image/webp",
+	".woff": "font/woff",
+	".woff2": "font/woff2",
+	".ttf": "font/ttf",
+	".otf": "font/otf",
+	".ico": "image/x-icon",
+	".txt": "text/plain; charset=utf-8",
+});
 
 /** Injectable, trusted-local-code host. Importing this module does no IO. */
 export function createPluginHost(deps: PluginHostDependencies) {
@@ -247,7 +346,11 @@ export function createPluginHost(deps: PluginHostDependencies) {
 				cleanup(() => services.workers.dispose());
 				const ctx: PluginBackendContext = {
 					manifest, directory: pkg.directory, dataDirectory, signal: activation.controller.signal, cleanup, ...services,
-					ownerDirectory: (pluginId: string) => ownerScopedDirectory(directory, pluginId, coreData),
+					ownerDirectory: (pluginId: string) => {
+						if (pluginId !== manifest.id) throw new Error("Plugin cannot access another plugin's owner directory");
+						if (hostedMode() && !currentOwnerId()) throw new Error("Owner scope is required in hosted mode");
+						return ownerScopedDirectory(directory, manifest.id, coreData);
+					},
 					createBackgroundTool(context, definition) { requireLive(); return services.createBackgroundTool(context, definition); },
 					registerInstructions(contribution: PluginInstructions) {
 						requireLive();
@@ -297,7 +400,7 @@ export function createPluginHost(deps: PluginHostDependencies) {
 					},
 					handle(name, handler) {
 						requireLive();
-						if (!operationId.test(name) || typeof handler !== "function") throw new Error("Invalid plugin operation id or handler");
+						if (!isValidPluginOperation(name) || typeof handler !== "function") throw new Error("Invalid plugin operation id or handler");
 						if (activation.handlers.has(name)) throw new Error(`Duplicate plugin operation: ${name}`);
 						// Unique token prevents a stale unregister from deleting a replacement.
 						const registered = (input: unknown) => handler(input);
@@ -318,7 +421,7 @@ export function createPluginHost(deps: PluginHostDependencies) {
 						},
 						emit(topic, data) {
 							if (!live(pkg, activation)) return;
-							if (!operationId.test(topic)) throw new Error("Invalid plugin notification topic");
+							if (!isValidPluginOperation(topic)) throw new Error("Invalid plugin notification topic");
 							try { deps.onNotification?.({ pluginId: manifest.id, topic, data }); } catch { /* Isolate observers. */ }
 						},
 					},
@@ -546,13 +649,13 @@ export function createPluginHost(deps: PluginHostDependencies) {
 		},
 		setEnabled(id: string, enabled: boolean): Promise<void> {
 			// Let a cooperative in-flight activation finish so queued teardown cannot deadlock.
-			if (!enabled) {
+			if (!enabled && isValidPluginId(id)) {
 				const activation = packages.get(id)?.activation;
 				if (activation && !activation.ready) activation.controller.abort();
 			}
 			return enqueue(async () => {
 				assertOpen(); await initializeInternal();
-				if (!PLUGIN_ID_PATTERN.test(id) || typeof enabled !== "boolean") throw new PluginHostError(400, "Invalid plugin enable request");
+				if (!isValidPluginId(id) || typeof enabled !== "boolean") throw new PluginHostError(400, "Invalid plugin enable request");
 				const pkg = get(id);
 				const state = readState(stateFile); // Recheck before overwriting externally changed state.
 				state.enabled[id] = enabled; writeState(stateFile, state);
@@ -574,15 +677,17 @@ export function createPluginHost(deps: PluginHostDependencies) {
 		refresh: () => enqueue(async () => { assertOpen(); await initializeInternal(); await discover(readState(stateFile)); change(); }),
 		async call(id: string, operation: string, input?: unknown): Promise<unknown> {
 			assertOpen();
+			if (!isValidPluginId(id)) throw new PluginHostError(400, "Invalid plugin id");
 			const pkg = get(id), activation = pkg.activation;
 			if (!pkg.info.enabled || !activation?.ready || !live(pkg, activation)) throw new PluginHostError(409, "Plugin is disabled or unavailable");
-			if (!operationId.test(operation)) throw new PluginHostError(400, "Invalid plugin operation id");
+			if (!isValidPluginOperation(operation)) throw new PluginHostError(400, "Invalid plugin operation id");
 			const handler = activation.handlers.get(operation);
 			if (!handler) throw new PluginHostError(404, `Unknown plugin operation: ${operation}`);
-			return handler(input);
+			return await handler(input);
 		},
 		async convertDocument(id: string, request: Request): ReturnType<PluginFrontendContext["documents"]["toMarkdown"]> {
 			assertOpen();
+			if (!isValidPluginId(id)) throw new PluginHostError(400, "Invalid plugin id");
 			const pkg = get(id), activation = pkg.activation;
 			if (!pkg.info.enabled || !activation?.ready || !live(pkg, activation)) throw new PluginHostError(409, "Plugin is disabled or unavailable");
 			const requireCurrent = () => {
@@ -601,19 +706,37 @@ export function createPluginHost(deps: PluginHostDependencies) {
 		},
 		asset(id: string, segments: string[]): { bytes: Uint8Array; contentType: string } {
 			assertOpen();
+			if (!isValidPluginId(id)) throw new PluginHostError(400, "Invalid plugin id");
 			const pkg = get(id), manifest = pkg.info.manifest;
 			if (!pkg.info.enabled || pkg.info.status !== "active" || !manifest || pkg.blocked) throw new PluginHostError(409, "Plugin assets are disabled or unavailable");
-			if (!segments.length || !segments.every(safeSegment)) throw new PluginHostError(400, "Invalid plugin asset path");
+			if (!isSafeAssetSegments(segments)) throw new PluginHostError(400, "Invalid plugin asset path");
 			const file = segments.join("/");
 			if (!(segments.length === 1 && (file === manifest.main || file === manifest.styles)) && !(segments.length > 1 && segments[0] === "assets")) throw new PluginHostError(404, "Plugin asset is not allowlisted");
 			if (segments.some(s => s === "data") || file === manifest.backend) throw new PluginHostError(404, "Private plugin file");
 			try {
-				if (pkg.info.origin === "core") pluginRoot(core!.directory);
-				pluginRoot(pkg.rootDirectory); regularFile(pkg.directory, file);
+				if (pkg.info.origin === "core") {
+					pluginRoot(core!.directory);
+					pluginRoot(pkg.rootDirectory);
+					if (!isStrictlyInside(fs.realpathSync.native(/* turbopackIgnore: true */ core!.directory), fs.realpathSync.native(/* turbopackIgnore: true */ pkg.rootDirectory))) {
+						throw new Error("Core plugin escapes core root");
+					}
+				} else {
+					pluginRoot(directory);
+					pluginRoot(pkg.rootDirectory);
+					const realPluginsRoot = fs.realpathSync.native(/* turbopackIgnore: true */ directory);
+					const realPkgRoot = fs.realpathSync.native(/* turbopackIgnore: true */ pkg.rootDirectory);
+					if (!isStrictlyInside(realPluginsRoot, realPkgRoot)) throw new Error("Plugin escapes plugins directory");
+					const realDist = fs.realpathSync.native(/* turbopackIgnore: true */ pkg.directory);
+					if (!isStrictlyInside(realPkgRoot, realDist)) throw new Error("Plugin dist escapes package root");
+				}
+				regularFile(pkg.directory, file, MAX_PLUGIN_ASSET_BYTES);
 			} catch { throw new PluginHostError(404, "Unknown or unsafe plugin asset"); }
 			const bytes = pkg.files.get(file);
 			if (!bytes) throw new PluginHostError(404, "Unknown plugin asset");
-			return { bytes: Uint8Array.from(bytes), contentType: mimeTypes[path.extname(file).toLowerCase()] ?? "application/octet-stream" };
+			if (bytes.byteLength > MAX_PLUGIN_ASSET_BYTES) throw new PluginHostError(413, "Plugin asset exceeds maximum allowed size");
+			const ext = path.extname(file).toLowerCase();
+			const contentType = Object.hasOwn(MIME_TYPES, ext) ? MIME_TYPES[ext]! : "application/octet-stream";
+			return { bytes: Uint8Array.from(bytes), contentType };
 		},
 		dispose(): Promise<void> {
 			if (disposing) return disposing;
