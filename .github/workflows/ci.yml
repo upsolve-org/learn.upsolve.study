@@ -165,11 +165,20 @@ jobs:
       # Verify the standalone pg-boss worker module graph loads cleanly under tsx.
       - run: node node_modules/tsx/dist/cli.mjs --import tsx -e "import('./scripts/worker.ts').then((m) => { if (typeof m.runQueuedJob !== 'function') process.exit(1); console.log('[ci] worker module OK'); })"
       - name: Package production release artifact
-        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        shell: bash
         run: |
-          tar czf /tmp/learn-release.tar.gz \
+          set -euo pipefail
+          tar --use-compress-program='gzip -9' -cf /tmp/learn-release.tar.gz \
             --exclude='.next/cache' \
             --exclude='.next/standalone' \
+            --exclude='.next/dev' \
+            --exclude='.next/build' \
+            --exclude='.next/diagnostics' \
+            --exclude='.next/trace' \
+            --exclude='.next/trace-build' \
+            --exclude='.next/types' \
+            --exclude='.next/*.nft.json' \
+            --exclude='.next/*.map' \
             .next \
             core-plugins \
             public \
@@ -189,12 +198,73 @@ jobs:
             proxy.ts \
             tsconfig.json
           ls -lh /tmp/learn-release.tar.gz
+      - name: Verify trimmed release tarball boots cleanly
+        shell: bash
+        run: |
+          set -euo pipefail
+          SMOKE_DIR="$(mktemp -d /tmp/learn-release-smoke.XXXXXX)"
+          SMOKE_DATA="$(mktemp -d /tmp/learn-release-data.XXXXXX)"
+          SERVER_PID=""
+          cleanup() {
+            if [[ -n "$SERVER_PID" ]]; then
+              pkill -P "$SERVER_PID" 2>/dev/null || true
+              kill "$SERVER_PID" 2>/dev/null || true
+              wait "$SERVER_PID" 2>/dev/null || true
+            fi
+            rm -rf "$SMOKE_DIR" "$SMOKE_DATA" /tmp/learn-smoke.log /tmp/learn-smoke-404.html
+          }
+          trap cleanup EXIT
+
+          tar xzf /tmp/learn-release.tar.gz -C "$SMOKE_DIR"
+          test ! -d "$SMOKE_DIR/.next/cache"
+          test ! -d "$SMOKE_DIR/.next/standalone"
+          test ! -e "$SMOKE_DIR/.next/trace"
+          test -z "$(find "$SMOKE_DIR/.next" -path "$SMOKE_DIR/.next/node_modules" -prune -o -type f \( -name '*.map' -o -name '*.nft.json' \) -print -quit)"
+
+          ln -s "$PWD/node_modules" "$SMOKE_DIR/node_modules"
+          (
+            cd "$SMOKE_DIR"
+            exec env LH_DATA_DIR="$SMOKE_DATA" ./node_modules/.bin/next start -H 127.0.0.1 -p 18300
+          ) >/tmp/learn-smoke.log 2>&1 &
+          SERVER_PID=$!
+
+          READY=0
+          for _ in $(seq 1 30); do
+            CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18300/ || true)"
+            if [[ "$CODE" == "200" ]]; then
+              READY=1
+              break
+            fi
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$READY" != "1" ]]; then
+            echo "[ci] Trimmed release tarball failed to boot next start" >&2
+            cat /tmp/learn-smoke.log >&2 || true
+            exit 1
+          fi
+
+          NOT_FOUND_CODE="$(curl -s -o /tmp/learn-smoke-404.html -w '%{http_code}' http://127.0.0.1:18300/__ci-smoke-missing-route__ || true)"
+          if [[ "$NOT_FOUND_CODE" != "404" ]] || ! grep -q "Page not found" /tmp/learn-smoke-404.html; then
+            echo "[ci] Expected HTTP 404 with branded not-found page, got HTTP $NOT_FOUND_CODE" >&2
+            cat /tmp/learn-smoke-404.html >&2 || true
+            exit 1
+          fi
+
+          (
+            cd "$SMOKE_DIR"
+            node node_modules/tsx/dist/cli.mjs --import tsx -e "import('./scripts/worker.ts').then((m) => { if (typeof m.runQueuedJob !== 'function') process.exit(1); })"
+          )
+          echo "[ci] Trimmed release tarball booted cleanly (HTTP 200 on /, HTTP 404 on missing route, worker OK)"
       - name: Upload release artifact
         if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: learn-release
           path: /tmp/learn-release.tar.gz
+          compression-level: 0
           retention-days: 1
 
   deploy:
@@ -208,7 +278,7 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: learn-release
           path: /tmp
@@ -224,5 +294,5 @@ jobs:
           printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
           ssh-keyscan -H "$VPS_HOST" >> ~/.ssh/known_hosts
-          scp -i ~/.ssh/deploy_key -o BatchMode=yes /tmp/learn-release.tar.gz "${VPS_USER}@${VPS_HOST}:/tmp/learn-release.tar.gz"
-          ssh -i ~/.ssh/deploy_key -o BatchMode=yes "${VPS_USER}@${VPS_HOST}" 'bash -s -- /tmp/learn-release.tar.gz' < deploy/deploy-release.sh
+          scp -i ~/.ssh/deploy_key -o BatchMode=yes -o ConnectTimeout=30 /tmp/learn-release.tar.gz "${VPS_USER}@${VPS_HOST}:/tmp/learn-release.tar.gz"
+          ssh -i ~/.ssh/deploy_key -o BatchMode=yes -o ConnectTimeout=30 "${VPS_USER}@${VPS_HOST}" 'bash -s -- /tmp/learn-release.tar.gz' < deploy/deploy-release.sh
