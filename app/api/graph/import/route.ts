@@ -33,6 +33,11 @@ import {
 
 export const dynamic = "force-dynamic";
 
+const SECURITY_HEADERS = {
+	"Cache-Control": "private, no-store",
+	"X-Content-Type-Options": "nosniff",
+};
+
 interface ImportResult {
 	requestIndex: number;
 	outcome: "completed" | "failed" | "partial" | "aborted" | "busy";
@@ -89,25 +94,25 @@ async function POSTHandler(request: Request) {
 		const oversized = err instanceof FormBodyLimitError;
 		return Response.json({ results: [] as ImportResult[], error: oversized
 			? "Import request is too large. Select fewer files."
-			: "Could not read the upload. It may be incomplete; please select the files again." }, { status: oversized ? 413 : 400 });
+			: "Could not read the upload. It may be incomplete; please select the files again." }, { status: oversized ? 413 : 400, headers: SECURITY_HEADERS });
 	}
 	const files = form.getAll("files").filter((f): f is File => f instanceof File);
 	if (files.reduce((total, file) => total + file.size, 0) > MAX_IMPORT_BYTES) {
-		return Response.json({ results: [] as ImportResult[], error: "Too big. Max 25 MB." }, { status: 413 });
+		return Response.json({ results: [] as ImportResult[], error: "Too big. Max 25 MB." }, { status: 413, headers: SECURITY_HEADERS });
 	}
 	if (files.length === 0) {
-		return Response.json({ results: [] as ImportResult[], error: "no files" }, { status: 400 });
+		return Response.json({ results: [] as ImportResult[], error: "no files" }, { status: 400, headers: SECURITY_HEADERS });
 	}
 
 	// PR198: folder-relative identity, matched to either browser filename form.
 	// Validate every path before conversions, metadata writes, or model calls.
 	const suppliedPaths = form.getAll("paths");
 	if (suppliedPaths.length > 0 && (suppliedPaths.length !== files.length || suppliedPaths.some((p) => typeof p !== "string"))) {
-		return Response.json({ results: [], error: "Invalid import paths" }, { status: 400 });
+		return Response.json({ results: [], error: "Invalid import paths" }, { status: 400, headers: SECURITY_HEADERS });
 	}
 	const paths = suppliedPaths.length > 0 ? suppliedPaths as string[] : files.map((f) => f.name);
 	if (files.some((file, i) => !validNotesPath(paths[i]!, file.name))) {
-		return Response.json({ results: [], error: "Import contains an unsafe or mismatched relative path" }, { status: 400 });
+		return Response.json({ results: [], error: "Import contains an unsafe or mismatched relative path" }, { status: 400, headers: SECURITY_HEADERS });
 	}
 	const results: ImportResult[] = [];
 	const queue = files.map((file, requestIndex) => ({ file, requestIndex, filePath: paths[requestIndex]! }));
@@ -149,7 +154,7 @@ async function POSTHandler(request: Request) {
 		}
 	});
 	await Promise.all(workers);
-	return Response.json({ results });
+	return Response.json({ results }, { headers: SECURITY_HEADERS });
 }
 
 // Tenancy: the body runs inside the caller's owner scope.

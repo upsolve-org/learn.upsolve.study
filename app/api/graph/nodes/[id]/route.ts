@@ -17,13 +17,43 @@ import { deleteGraphNode, ownerScoped } from "@/src/server";
  * synchronous end to end — nothing interleaves. The response carries what
  * was removed plus the new graphRevision (the refetch signal).
  */
+export const dynamic = "force-dynamic";
+
+const MAX_NODE_ID_LENGTH = 256;
+const SECURITY_HEADERS = {
+	"Cache-Control": "private, no-store",
+	"X-Content-Type-Options": "nosniff",
+};
+
+function isValidNodeId(id: string): boolean {
+	if (id.length === 0 || id.length > MAX_NODE_ID_LENGTH) return false;
+	if (id.trim().length === 0 || id === "." || id === "..") return false;
+	for (const ch of id) {
+		const code = ch.charCodeAt(0);
+		if (code <= 0x1f || code === 0x7f || ch === "/" || ch === "\\") return false;
+	}
+	return true;
+}
+
 async function DELETEHandler(_req: Request, { params }: { params: Promise<{ id: string }> }) {
 	const { id } = await params;
+	if (!isValidNodeId(id)) {
+		return Response.json(
+			{ error: "Invalid node id", code: "invalid_id" },
+			{ status: 400, headers: SECURITY_HEADERS },
+		);
+	}
 	const outcome = await deleteGraphNode(id);
 	if (!outcome.ok) {
-		return Response.json({ error: outcome.error, code: outcome.code }, { status: outcome.status });
+		return Response.json(
+			{ error: outcome.error, code: outcome.code },
+			{ status: outcome.status, headers: SECURITY_HEADERS },
+		);
 	}
-	return Response.json({ stats: outcome.stats, graphRevision: outcome.graphRevision });
+	return Response.json(
+		{ stats: outcome.stats, graphRevision: outcome.graphRevision },
+		{ headers: SECURITY_HEADERS },
+	);
 }
 
 // Tenancy: the body runs inside the caller's owner scope.

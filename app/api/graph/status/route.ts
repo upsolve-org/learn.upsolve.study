@@ -11,7 +11,12 @@ import { chatStore, extractionStatuses, ownerScoped } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
-async function GETHandler() {
+const SECURITY_HEADERS = {
+	"Cache-Control": "private, no-store",
+	"X-Content-Type-Options": "nosniff",
+};
+
+async function GETHandler(_request?: Request) {
 	const runs = await Promise.all(extractionStatuses().map(async (run) => ({
 		// Unique row id (the registry job key: source id, or "src#i" for
 		// chunk jobs) — one source's rows share chatId, and React keys on
@@ -32,7 +37,7 @@ async function GETHandler() {
 		// consumer's (core/prices.ts helpers — nothing stores dollars).
 		usage: run.usage,
 	})));
-	return Response.json({ runs });
+	return Response.json({ runs }, { headers: SECURITY_HEADERS });
 }
 
 // Tenancy: the body runs inside the caller's owner scope.

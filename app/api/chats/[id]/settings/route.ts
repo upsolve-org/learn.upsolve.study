@@ -24,17 +24,47 @@ import {
  * The body parsing itself is shared with the draft route
  * (src/server/settings-body.ts, default-settings wave 2026-09-18).
  */
+export const dynamic = "force-dynamic";
+
+const CHAT_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const SECURITY_HEADERS = {
+	"Cache-Control": "private, no-store",
+	"X-Content-Type-Options": "nosniff",
+};
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 async function PUTHandler(req: Request, { params }: { params: Promise<{ id: string }> }) {
 	const { id } = await params;
-	if (!(await getChat(id))) return Response.json({ error: "Not found" }, { status: 404 });
+	if (!CHAT_ID.test(id)) {
+		return Response.json({ error: "Invalid chat id" }, { status: 400, headers: SECURITY_HEADERS });
+	}
+	if (!(await getChat(id))) {
+		return Response.json({ error: "Not found" }, { status: 404, headers: SECURITY_HEADERS });
+	}
 
-	const body = await req.json().catch(() => null);
+	let body: unknown;
+	try {
+		body = await req.json();
+	} catch {
+		return Response.json({ error: "Invalid JSON body" }, { status: 400, headers: SECURITY_HEADERS });
+	}
+	if (!isPlainObject(body)) {
+		return Response.json({ error: "Invalid JSON body" }, { status: 400, headers: SECURITY_HEADERS });
+	}
 	const parsed = parseSettingsBody(body);
-	if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 });
+	if (!parsed.ok) {
+		return Response.json({ error: parsed.error }, { status: 400, headers: SECURITY_HEADERS });
+	}
 
 	const verdict = validateChatSettings(parsed.settings);
 	if (!verdict.ok) {
-		return Response.json({ error: verdict.error, supported: verdict.supported }, { status: 400 });
+		return Response.json(
+			{ error: verdict.error, supported: verdict.supported },
+			{ status: 400, headers: SECURITY_HEADERS },
+		);
 	}
 
 	// Replace-whole persists the validated, level-clamped object — no
@@ -44,7 +74,7 @@ async function PUTHandler(req: Request, { params }: { params: Promise<{ id: stri
 	// supported (body model, else the record's strong slot).
 	const settings = clampChatLevel(parsed.settings, (await effectiveSettings()).models.strong);
 	await stores.chatStore.saveSettings(id, settings);
-	return Response.json({ settings });
+	return Response.json({ settings }, { headers: SECURITY_HEADERS });
 }
 
 // Tenancy: the body runs inside the caller's owner scope.

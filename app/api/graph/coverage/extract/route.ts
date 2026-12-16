@@ -10,30 +10,49 @@
  * flight (the dock is the source of truth for that); failures are logged
  * by the pipeline and leave coverage untouched — the button stays honest.
  */
-import { extraction, extractionStatuses, ownerScoped } from "@/src/server";
+import { extraction, extractionStatuses, getChat, ownerScoped } from "@/src/server";
 
 export const dynamic = "force-dynamic";
+
+const CHAT_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const SECURITY_HEADERS = {
+	"Cache-Control": "private, no-store",
+	"X-Content-Type-Options": "nosniff",
+};
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
 async function POSTHandler(request: Request) {
 	let body: unknown;
 	try {
 		body = await request.json();
 	} catch {
-		return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+		return Response.json({ error: "Invalid JSON body" }, { status: 400, headers: SECURITY_HEADERS });
 	}
-	const chatId = (body as { chatId?: unknown }).chatId;
-	if (typeof chatId !== "string" || chatId === "") {
-		return Response.json({ error: 'Body must be {chatId: string}' }, { status: 400 });
+	if (!isPlainObject(body)) {
+		return Response.json({ error: "Body must be {chatId: string}" }, { status: 400, headers: SECURITY_HEADERS });
+	}
+	const chatId = body.chatId;
+	if (typeof chatId !== "string" || !CHAT_ID.test(chatId)) {
+		return Response.json({ error: "Body must be {chatId: string}" }, { status: 400, headers: SECURITY_HEADERS });
+	}
+	if (!(await getChat(chatId))) {
+		return Response.json({ error: "Unknown chat" }, { status: 404, headers: SECURITY_HEADERS });
 	}
 	if (extractionStatuses().some((run) => run.kind === "chat" && run.chatId === chatId)) {
-		return Response.json({ error: "An extraction run is already in flight for this session" }, { status: 409 });
+		return Response.json(
+			{ error: "An extraction run is already in flight for this session" },
+			{ status: 409, headers: SECURITY_HEADERS },
+		);
 	}
 	// Fire-and-forget, like the trigger: the dock + the coverage panel's
 	// running flags track progress; the promise never blocks the response.
 	void extraction.runExtraction(chatId).catch((err: unknown) => {
 		console.error(`[chat ${chatId}] manual extraction failed:`, err);
 	});
-	return Response.json({ started: true }, { status: 202 });
+	return Response.json({ started: true }, { status: 202, headers: SECURITY_HEADERS });
 }
 
 // Tenancy: the body runs inside the caller's owner scope.

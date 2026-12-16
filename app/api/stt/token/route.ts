@@ -15,16 +15,38 @@
  */
 import { keyValue, ownerScoped, sttGatewayUrl } from "@/src/server";
 
-async function GETHandler() {
+export const dynamic = "force-dynamic";
+
+const DEEPGRAM_GRANT_TIMEOUT_MS = 15_000;
+const NO_STORE_HEADERS = {
+	"Cache-Control": "no-store",
+	"X-Content-Type-Options": "nosniff",
+};
+
+function redactSecret(text: string, secret: string): string {
+	if (!secret) return text;
+	let out = text.replaceAll(secret, "[redacted]");
+	const encoded = encodeURIComponent(secret);
+	if (encoded !== secret) out = out.replaceAll(encoded, "[redacted]");
+	return out;
+}
+
+function isAbortOrTimeoutError(err: unknown): boolean {
+	if (typeof err !== "object" || err === null) return false;
+	const name = (err as { name?: unknown }).name;
+	return name === "TimeoutError" || name === "AbortError";
+}
+
+async function GETHandler(_request?: Request) {
 	// Local Parakeet gateway: no token is needed — the renderer uploads a
 	// batch WAV to /api/stt/transcribe instead of opening a Deepgram socket.
-	if (sttGatewayUrl()) return Response.json({ mode: "local" });
+	if (sttGatewayUrl()) return Response.json({ mode: "local" }, { headers: NO_STORE_HEADERS });
 
 	const key = keyValue("DEEPGRAM_API_KEY");
 	if (!key) {
 		return Response.json(
 			{ message: "No DEEPGRAM_API_KEY — add it to auth.json (desktop) or .env.local (dev)." },
-			{ status: 503 },
+			{ status: 503, headers: NO_STORE_HEADERS },
 		);
 	}
 
@@ -33,21 +55,47 @@ async function GETHandler() {
 			method: "POST",
 			headers: { Authorization: `Token ${key}`, "Content-Type": "application/json" },
 			body: JSON.stringify({ ttl_seconds: 300 }),
+			signal: AbortSignal.timeout(DEEPGRAM_GRANT_TIMEOUT_MS),
 		});
 		if (!res.ok) {
-			const detail = await res.text();
+			const rawDetail = await res.text().catch(() => "");
+			const safeDetail = redactSecret(rawDetail, key).slice(0, 200);
 			return Response.json(
-				{ message: `Deepgram token grant failed (${res.status}): ${detail.slice(0, 200)}` },
-				{ status: 502 },
+				{ message: `Deepgram token grant failed (${res.status}): ${safeDetail}` },
+				{ status: 502, headers: NO_STORE_HEADERS },
 			);
 		}
-		const data = (await res.json()) as { access_token?: string };
-		if (!data.access_token) {
-			return Response.json({ message: "Deepgram grant returned no token" }, { status: 502 });
+		let data: unknown;
+		try {
+			data = await res.json();
+		} catch {
+			return Response.json(
+				{ message: "Deepgram grant returned invalid JSON" },
+				{ status: 502, headers: NO_STORE_HEADERS },
+			);
 		}
-		return Response.json({ token: data.access_token });
-	} catch {
-		return Response.json({ message: "Deepgram unreachable" }, { status: 502 });
+		const token =
+			typeof data === "object" && data !== null && !Array.isArray(data)
+				? (data as { access_token?: unknown }).access_token
+				: undefined;
+		if (typeof token !== "string" || token.length === 0) {
+			return Response.json(
+				{ message: "Deepgram grant returned no token" },
+				{ status: 502, headers: NO_STORE_HEADERS },
+			);
+		}
+		return Response.json({ token }, { headers: NO_STORE_HEADERS });
+	} catch (err) {
+		if (isAbortOrTimeoutError(err)) {
+			return Response.json(
+				{ message: "Deepgram token grant timed out" },
+				{ status: 504, headers: NO_STORE_HEADERS },
+			);
+		}
+		return Response.json(
+			{ message: "Deepgram unreachable" },
+			{ status: 502, headers: NO_STORE_HEADERS },
+		);
 	}
 }
 
