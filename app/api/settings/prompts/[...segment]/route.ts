@@ -27,15 +27,20 @@
 
 import {
 	allSegmentPaths,
+	effectiveSettings,
 	invalidateCachedSettings,
 	isValidSegmentPath,
-	promptOverrides,
-	readSettingsRecord,
-	writeSettingsRecord,
 	ownerScoped,
+	stores,
+	writeStoredSettings,
 } from "@/src/server";
 
 export const dynamic = "force-dynamic";
+
+const RESPONSE_HEADERS = {
+	"Cache-Control": "private, no-store",
+	"X-Content-Type-Options": "nosniff",
+};
 
 /** Re-join the catch-all segments into the mirror-layout path; null when
  *  the shape is invalid (traversal, wrong layout — the store re-guards). */
@@ -47,40 +52,41 @@ function segmentPathFrom(segments: string[]): string | null {
 async function PUTHandler(request: Request, ctx: { params: Promise<{ segment: string[] }> }) {
 	const { segment } = await ctx.params;
 	const path = segmentPathFrom(segment);
-	if (!path) return Response.json({ error: "invalid segment path" }, { status: 400 });
+	if (!path) return Response.json({ error: "invalid segment path" }, { status: 400, headers: RESPONSE_HEADERS });
 	const body = (await request.json().catch(() => null)) as { text?: unknown } | null;
 	if (!body || typeof body.text !== "string") {
-		return Response.json({ error: "body must be {text: string}" }, { status: 400 });
+		return Response.json({ error: "body must be {text: string}" }, { status: 400, headers: RESPONSE_HEADERS });
 	}
 	if (!new Set(allSegmentPaths()).has(path)) {
 		return Response.json(
 			{ error: `"${path}" is not a current source segment`, supported: allSegmentPaths() },
-			{ status: 400 },
+			{ status: 400, headers: RESPONSE_HEADERS },
 		);
 	}
-	promptOverrides.writeOverride(path, body.text);
-	return Response.json({ path, text: body.text });
+	await stores.promptOverrides.writeOverride(path, body.text);
+	return Response.json({ path, text: body.text }, { headers: RESPONSE_HEADERS });
 }
 
 async function DELETEHandler(_request: Request, ctx: { params: Promise<{ segment: string[] }> }) {
 	const { segment } = await ctx.params;
 	const path = segmentPathFrom(segment);
-	if (!path) return Response.json({ error: "invalid segment path" }, { status: 400 });
+	if (!path) return Response.json({ error: "invalid segment path" }, { status: 400, headers: RESPONSE_HEADERS });
 	// Clear the record's switch FIRST (crash between the two leaves "off +
 	// file" — valid — never an orphaned ON), then unlink the file.
-	const record = readSettingsRecord();
+	const record = await stores.settingsStore.readSettings();
 	const hadSwitch = record?.agent?.prompts?.[path] === true;
 	if (record && record.agent?.prompts?.[path] !== undefined) {
 		const prompts = { ...record.agent.prompts };
 		delete prompts[path];
-		writeSettingsRecord({ ...record, agent: { ...record.agent, prompts } });
-		// The record changed — drop the per-owner snapshot the sync seams read.
+		await writeStoredSettings({ ...record, agent: { ...record.agent, prompts } });
+		// The record changed — drop the per-owner snapshot the sync seams read and refresh.
 		invalidateCachedSettings();
+		await effectiveSettings();
 	}
-	promptOverrides.deleteOverride(path);
+	await stores.promptOverrides.deleteOverride(path);
 	// switchCleared tells the caller their on-switch went off WITH the file
 	// (additive; the GET view derives the same truth from record+file).
-	return Response.json({ path, deleted: true, switchCleared: hadSwitch });
+	return Response.json({ path, deleted: true, switchCleared: hadSwitch }, { headers: RESPONSE_HEADERS });
 }
 
 // Tenancy: the body runs inside the caller's owner scope.

@@ -1,5 +1,5 @@
 import { NewSession } from "@/components/new-session";
-import { asRequestOwner, readSettingsRecord } from "@/src/server";
+import { asRequestOwner, stores } from "@/src/server";
 import { slotsConfigured } from "@/src/core";
 
 export const dynamic = "force-dynamic";
@@ -21,7 +21,7 @@ export default async function NewSessionPage({
 	searchParams: Promise<{ mode?: string }>;
 }) {
 	const { mode } = await searchParams;
-	const configured = await asRequestOwner(() => slotsConfigured(readSettingsRecord()?.models));
+	const configured = await asRequestOwner(async () => slotsConfigured((await stores.settingsStore.readSettings())?.models));
 	return (
 		<NewSession
 			initialConfigured={configured}

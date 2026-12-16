@@ -16,22 +16,26 @@ export { joinPages } from "../agent/subagents/pdf-markdown.ts";
 export * from "./commit-positions.ts";
 export * from "./jobs.ts";
 export { prepareSubmissionImages, prepareSubmissionImageChannels } from "./submission-images.ts";
+import { stores } from "./stores.ts";
 export * from "./stores.ts";
 export * from "./blobs.ts";
 export * from "./attachments.ts";
 export * from "./stt.ts";
 export { refreshWorkerRequestAdmission } from "../agent/worker-request-admission.ts";
 export { readRenderSettings, writeRenderSettings } from "../store/render-settings.ts";
-// The settings record + prompt overrides (settings-storage wave, 2026-09-19).
-// The *Record aliases keep the app/api/settings routes explicit about which
-// seam they touch (the raw record, not the chat-section convenience view).
+// Live delegating proxies backed by `stores` so routes and server components
+// always talk to the active backend (PostgreSQL in hosted mode, fs locally, or
+// test doubles via configureStores).
+export const settingsStore = stores.settingsStore;
+export const promptOverrides = stores.promptOverrides;
+export const themeStore = stores.themeStore;
+// Legacy synchronous fs aliases retained only for existing fs unit tests;
+// app/ routes and server components MUST use async `stores.settingsStore` /
+// `readStoredSettings` / `writeStoredSettings`.
 export {
 	readSettings as readSettingsRecord,
 	writeSettings as writeSettingsRecord,
-	settingsStore,
 } from "../store/settings.ts";
-export { promptOverrides } from "../store/prompt-overrides.ts";
-export { themeStore } from "../store/themes.ts";
 export { readThemeBoot, type ThemeBoot } from "./theme-boot.ts";
 export { isValidSegmentPath } from "../core/prompt-segments.ts";
 // The canonical segment discovery/resolution lives in the agent layer
