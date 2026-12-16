@@ -96,10 +96,96 @@ const runDemoInput = Type.Object({
 	),
 });
 
+/** Hard bounds for demo-builder inputs, outputs, and headless verification. */
+export const MAX_DEMO_HTML_BYTES = 512 * 1024;
+export const MAX_DEMO_PROBE_CHARS = 2_000;
+const MAX_PROBE_RESULT_CHARS = 2_000;
+const MAX_ERROR_ITEM_CHARS = 500;
+const MAX_DEMO_NOTES_CHARS = 4_000;
+const MAX_DEMO_TITLE_CHARS = 200;
+const DEFAULT_MAX_STEPS = 24;
+const MAX_ALLOWED_STEPS = 40;
+const RUN_DEMO_TIMEOUT_MS = 60_000;
+
+function createAbortError(): Error {
+	const err = new Error("aborted");
+	err.name = "AbortError";
+	return err;
+}
+
+function isAbortError(err: unknown): boolean {
+	return err instanceof Error && err.name === "AbortError";
+}
+
+function clampInt(value: number | undefined, fallback: number, min: number, max: number): number {
+	if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+	return Math.max(min, Math.min(max, Math.floor(value)));
+}
+
+function truncateText(text: string, max: number): string {
+	return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+function serializeProbeResult(value: unknown): string {
+	try {
+		const raw = JSON.stringify(value) ?? "undefined";
+		return truncateText(raw, MAX_PROBE_RESULT_CHARS);
+	} catch {
+		return truncateText(String(value), MAX_PROBE_RESULT_CHARS);
+	}
+}
+
+async function runDemoBounded(
+	headless: HeadlessApi,
+	html: string,
+	opts?: { probe?: string },
+	signal?: AbortSignal,
+	timeoutMs = RUN_DEMO_TIMEOUT_MS,
+): Promise<DemoRunResult> {
+	if (signal?.aborted) throw createAbortError();
+	const runPromise = Promise.resolve().then(() => headless.runDemo(html, opts));
+	// Avoid unhandled rejection if timeout/abort wins the race before runDemo settles.
+	void runPromise.catch(() => undefined);
+
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let onAbort: (() => void) | undefined;
+	try {
+		return await Promise.race([
+			runPromise,
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(() => reject(new Error(`headless demo verification timed out after ${timeoutMs}ms`)), timeoutMs);
+				timer.unref?.();
+				if (signal) {
+					onAbort = () => reject(createAbortError());
+					signal.addEventListener("abort", onAbort, { once: true });
+				}
+			}),
+		]);
+	} finally {
+		if (timer) clearTimeout(timer);
+		if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+	}
+}
+
+function normalizeRunResult(result: DemoRunResult): DemoRunResult {
+	const consoleErrors = Array.isArray(result?.consoleErrors) ? result.consoleErrors.map((e) => String(e)) : [];
+	const pageErrors = Array.isArray(result?.pageErrors) ? result.pageErrors.map((e) => String(e)) : [];
+	const failedRequests = Array.isArray(result?.failedRequests) ? result.failedRequests.map((r) => String(r)) : [];
+	const ok = Boolean(result?.ok) && consoleErrors.length === 0 && pageErrors.length === 0 && failedRequests.length === 0;
+	return {
+		consoleErrors,
+		pageErrors,
+		failedRequests,
+		...(result && "probeResult" in result ? { probeResult: result.probeResult } : {}),
+		ok,
+	};
+}
+
 export function createDemoBuilderTools(
 	state: BuilderState,
 	headless: HeadlessApi,
 	onActivity?: (line: string) => void,
+	abortSignal?: AbortSignal,
 ): Record<string, AgentTool<any>> {
 	return healToolRecord({
 		write_demo: {
@@ -111,9 +197,13 @@ export function createDemoBuilderTools(
 			parameters: writeDemoInput,
 			execute: serverExecute("write_demo", writeDemoInput, async ({ html }) => {
 				if (!html || html.trim().length === 0) return "ERROR: empty document — write the full HTML.";
+				const bytes = Buffer.byteLength(html, "utf8");
+				if (bytes > MAX_DEMO_HTML_BYTES) {
+					return `ERROR: demo HTML (${(bytes / 1024).toFixed(1)} KB) exceeds the ${Math.round(MAX_DEMO_HTML_BYTES / 1024)} KB size limit — simplify the document and avoid large embedded assets.`;
+				}
 				state.html = html;
-				onActivity?.(`write_demo: ${(html.length / 1024).toFixed(1)} KB`);
-				return `Saved (${html.length} bytes). Now call run_demo to test it — never deliver untested.`;
+				onActivity?.(`write_demo: ${(bytes / 1024).toFixed(1)} KB`);
+				return `Saved (${bytes} bytes). Now call run_demo to test it — never deliver untested.`;
 			}),
 		},
 		run_demo: {
@@ -123,17 +213,23 @@ export function createDemoBuilderTools(
 				"Headlessly execute the current demo in a browser and report console errors, uncaught errors, and failed requests. " +
 				"Optionally pass a probe expression to assert on page state.",
 			parameters: runDemoInput,
-			execute: serverExecute("run_demo", runDemoInput, async ({ probe }) => {
+			execute: serverExecute("run_demo", runDemoInput, async ({ probe }, ctx) => {
+				const signal = abortSignal ?? ctx.signal;
+				if (signal?.aborted) throw createAbortError();
 				if (!state.html) return "ERROR: nothing to run — call write_demo first.";
+				if (probe !== undefined && probe.length > MAX_DEMO_PROBE_CHARS) {
+					return `ERROR: probe expression exceeds the ${MAX_DEMO_PROBE_CHARS}-character limit.`;
+				}
 				const reason = headless.unavailableReason();
 				if (reason) return `HEADLESS UNAVAILABLE: ${reason}`;
 				let result: DemoRunResult;
 				try {
-					result = await headless.runDemo(state.html, probe ? { probe } : undefined);
+					result = normalizeRunResult(await runDemoBounded(headless, state.html, probe ? { probe } : undefined, signal));
 				} catch (err) {
+					if (signal?.aborted || isAbortError(err)) throw err;
 					const msg = err instanceof Error ? err.message : String(err);
 					onActivity?.("run_demo: browser error");
-					return `HEADLESS ERROR (retrying may help): ${msg}`;
+					return `HEADLESS ERROR (retrying may help): ${truncateText(msg, MAX_ERROR_ITEM_CHARS)}`;
 				}
 				state.testedHtml = state.html;
 				state.lastResult = result;
@@ -159,17 +255,17 @@ function formatRunResult(result: DemoRunResult): string {
 	if (result.ok) {
 		const probe =
 			result.probeResult !== undefined
-				? ` Probe result: ${JSON.stringify(result.probeResult) ?? "undefined"}.`
+				? ` Probe result: ${serializeProbeResult(result.probeResult)}.`
 				: "";
 		return `PASSED: no console errors, no uncaught errors, no failed requests.${probe} If you are satisfied, finish with your notes; otherwise keep improving and re-test.`;
 	}
 	const sections: string[] = [`FAILED: ${summarizeCounts(result)}.`];
 	if (result.consoleErrors.length > 0)
-		sections.push(`Console errors:\n${result.consoleErrors.slice(0, 10).map((e) => `- ${e}`).join("\n")}`);
+		sections.push(`Console errors:\n${result.consoleErrors.slice(0, 10).map((e) => `- ${truncateText(e, MAX_ERROR_ITEM_CHARS)}`).join("\n")}`);
 	if (result.pageErrors.length > 0)
-		sections.push(`Uncaught errors:\n${result.pageErrors.slice(0, 10).map((e) => `- ${e}`).join("\n")}`);
+		sections.push(`Uncaught errors:\n${result.pageErrors.slice(0, 10).map((e) => `- ${truncateText(e, MAX_ERROR_ITEM_CHARS)}`).join("\n")}`);
 	if (result.failedRequests.length > 0)
-		sections.push(`Failed requests:\n${result.failedRequests.slice(0, 10).map((r) => `- ${r}`).join("\n")}`);
+		sections.push(`Failed requests:\n${result.failedRequests.slice(0, 10).map((r) => `- ${truncateText(r, MAX_ERROR_ITEM_CHARS)}`).join("\n")}`);
 	sections.push("Fix the document (write_demo) and re-test (run_demo).");
 	return sections.join("\n");
 }
@@ -177,15 +273,22 @@ function formatRunResult(result: DemoRunResult): string {
 /** Short summary of a run for failure notes. */
 function failureSummary(result: DemoRunResult | null): string {
 	if (!result) return "never tested";
-	const details = [...result.consoleErrors, ...result.pageErrors, ...result.failedRequests].slice(0, 5);
+	const details = [...result.consoleErrors, ...result.pageErrors, ...result.failedRequests]
+		.slice(0, 5)
+		.map((item) => truncateText(item, MAX_ERROR_ITEM_CHARS));
 	return details.length > 0 ? `${summarizeCounts(result)} — ${details.join(" | ")}` : summarizeCounts(result);
 }
 
 export async function runDemoBuilder(input: DemoBuilderInput, opts: DemoBuilderOptions = {}): Promise<DemoResult> {
 	const headless = opts.headless ?? getHeadless();
-	const title = input.title.trim() || "Interactive demo";
+	const title = truncateText(input.title.trim() || "Interactive demo", MAX_DEMO_TITLE_CHARS);
 	const brief = input.brief.trim() || "(no brief)";
-	const notes = (text: string) => (text.trim() ? text.trim() : undefined);
+	const maxSteps = clampInt(opts.maxSteps, DEFAULT_MAX_STEPS, 1, MAX_ALLOWED_STEPS);
+	const notes = (text: string) => (text.trim() ? truncateText(text.trim(), MAX_DEMO_NOTES_CHARS) : undefined);
+
+	if (opts.abortSignal?.aborted) {
+		return { title, html: "", tested: true, notes: "FAILED: the builder crashed — aborted" };
+	}
 
 	const reason = headless.unavailableReason();
 	if (reason) {
@@ -204,21 +307,28 @@ export async function runDemoBuilder(input: DemoBuilderInput, opts: DemoBuilderO
 
 	let finalText = "";
 	try {
-		const result = await runSubagent(Object.values(createDemoBuilderTools(state, headless, opts.onActivity)), {
-			role: "demoBuilder",
-			engine: opts.engine,
-			systemPrompt: INSTRUCTIONS,
-			prompt,
-			maxTurns: opts.maxSteps ?? 24,
-			abortSignal: opts.abortSignal,
-			onUsage: (usage) => opts.onUsage?.(usage),
-			onToolStart: (toolName) => opts.onActivity?.(toolName),
-			chatId: opts.chatId,
-		});
+		const result = await runSubagent(
+			Object.values(createDemoBuilderTools(state, headless, opts.onActivity, opts.abortSignal)),
+			{
+				role: "demoBuilder",
+				engine: opts.engine,
+				systemPrompt: INSTRUCTIONS,
+				prompt,
+				maxTurns: maxSteps,
+				abortSignal: opts.abortSignal,
+				onUsage: (usage) => opts.onUsage?.(usage),
+				onToolStart: (toolName) => opts.onActivity?.(toolName),
+				chatId: opts.chatId,
+			},
+		);
 		finalText = result.text;
 	} catch (err) {
-		const msg = err instanceof Error ? err.message : String(err);
-		return { title, html: "", tested: true, notes: `FAILED: the builder crashed — ${msg}` };
+		const msg = opts.abortSignal?.aborted || isAbortError(err) ? "aborted" : (err instanceof Error ? err.message : String(err));
+		return { title, html: "", tested: true, notes: `FAILED: the builder crashed — ${truncateText(msg, MAX_ERROR_ITEM_CHARS)}` };
+	}
+
+	if (opts.abortSignal?.aborted) {
+		return { title, html: "", tested: true, notes: "FAILED: the builder crashed — aborted" };
 	}
 
 	// The model produced nothing.
@@ -234,13 +344,22 @@ export async function runDemoBuilder(input: DemoBuilderInput, opts: DemoBuilderO
 	// The verify gate: the delivered html must have a clean headless run —
 	// even when the model claims success or forgets the final run_demo.
 	if (state.testedHtml !== state.html || !state.lastResult?.ok) {
+		if (opts.abortSignal?.aborted) {
+			return { title, html: "", tested: true, notes: "FAILED: the builder crashed — aborted" };
+		}
 		opts.onActivity?.("final verification");
 		let verify: DemoRunResult;
 		try {
-			verify = await headless.runDemo(state.html);
+			verify = normalizeRunResult(await runDemoBounded(headless, state.html, undefined, opts.abortSignal));
 		} catch (err) {
+			if (opts.abortSignal?.aborted || isAbortError(err)) {
+				return { title, html: "", tested: true, notes: "FAILED: the builder crashed — aborted" };
+			}
 			const msg = err instanceof Error ? err.message : String(err);
-			return { title, html: "", tested: true, notes: `FAILED: final verification crashed — ${msg}` };
+			return { title, html: "", tested: true, notes: `FAILED: final verification crashed — ${truncateText(msg, MAX_ERROR_ITEM_CHARS)}` };
+		}
+		if (opts.abortSignal?.aborted) {
+			return { title, html: "", tested: true, notes: "FAILED: the builder crashed — aborted" };
 		}
 		state.lastResult = verify;
 		if (!verify.ok) {

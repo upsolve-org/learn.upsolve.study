@@ -27,7 +27,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ModelRole } from "../../../config.ts";
 import { ROLE_SLOT, modelsNotConfigured, type ModelSlotName, type ProviderKeyMissing } from "../../core/settings.ts";
-import type { ChatStore, JobStore, MaybePromise } from "../../core/ports.ts";
+import type { ChatStore, JobPatch, JobStore, MaybePromise } from "../../core/ports.ts";
 import { runDemoBuilder } from "./demo-builder.ts";
 import { runPdfReaderAgent } from "./pdf-reader.ts";
 import { runResearcherAgent } from "./researcher.ts";
@@ -106,8 +106,8 @@ export interface JobRunner {
 }
 
 /** One job loop's injected machinery: the kill switch (real abort, 2026-09
- * semantics) and the usage tap (money channel — every model call folds into
- * JobRecord.usage as it completes). */
+ * semantics), the usage tap (money channel — every model call folds into
+ * JobRecord.usage as it completes), and the serialized progress channel. */
 interface LoopContext {
 	/** Fires when abortJob kills the run; abortSignal is passed into every
 	 * model call so the spend stops mid-call, not at the next loop check. */
@@ -117,7 +117,19 @@ interface LoopContext {
 	chatId?: string;
 	/** Fold one model call's usage into the job record (progress write). */
 	onUsage: (step: UsageStepLike) => void;
+	/** Write a serialized, error-isolated activity/usage progress patch. */
+	writeProgress: (patch: JobPatch) => void;
 }
+
+interface ProgressState {
+	sealed: boolean;
+	inFlight: boolean;
+	tail: Promise<void>;
+	abortSignal: AbortSignal;
+}
+
+const MAX_FETCHED_URLS = 100;
+const MAX_ACTIVITY_QUERY_CHARS = 200;
 
 /** The kind→role table (model slots wave, 2026-09-20): which ModelRole's
  * engine each sub-agent kind runs — the engineFor injection key. */
@@ -128,13 +140,12 @@ const KIND_ROLE: Record<BuiltinJobKind, ModelRole> = {
 	pdf: "pdfReader",
 };
 
-/** Progress writes (activity line, running usage) are fire-and-forget: they
- *  must never block the loop, and under an async backend a failed write must
- *  not surface as an unhandled rejection (which would kill the process). */
-function progressWrite(written: unknown): void {
-	if (written && typeof (written as Promise<unknown>).then === "function") {
-		void (written as Promise<unknown>).catch((error: unknown) => console.warn("[job] progress write failed:", error));
-	}
+function isPromiseLike<T>(value: unknown): value is PromiseLike<T> {
+	return (
+		value !== null &&
+		(typeof value === "object" || typeof value === "function") &&
+		typeof (value as PromiseLike<T>).then === "function"
+	);
 }
 
 export function createJobRunner(deps: JobRunnerDeps): JobRunner {
@@ -143,24 +154,82 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 	/** Running usage totals per live job (the loop's onUsage folds here,
 	 * then writes through the job store so the poll sees progress). */
 	const usageTotals = new Map<string, JobUsage>();
+	/** Serialized progress-write state per active run so late async ticks
+	 *  cannot reject unhandled or overwrite terminal writes. */
+	const progressStates = new Map<string, ProgressState>();
 
-	async function makeLoopContext(jobId: string, engine: PiEngine): Promise<LoopContext> {
-		const chatId = (await jobStore.getJob(jobId))?.chatId;
+	function enqueueProgress(jobId: string, state: ProgressState, patch: JobPatch): void {
+		if (state.sealed) return;
+		if (state.abortSignal.aborted && "activity" in patch) return;
+
+		if (!state.inFlight) {
+			let written: unknown;
+			try {
+				written = jobStore.updateJob(jobId, patch);
+			} catch (error) {
+				console.warn(`[job ${jobId}] progress write failed:`, error);
+				return;
+			}
+			if (!isPromiseLike(written)) return;
+			state.inFlight = true;
+			const settled = Promise.resolve(written)
+				.then(
+					() => undefined,
+					(error: unknown) => {
+						console.warn(`[job ${jobId}] progress write failed:`, error);
+					},
+				)
+				.finally(() => {
+					if (state.tail === settled) state.inFlight = false;
+				});
+			state.tail = settled;
+			return;
+		}
+
+		const next = state.tail
+			.then(async () => {
+				if (state.sealed) return;
+				if (state.abortSignal.aborted && "activity" in patch) return;
+				try {
+					await jobStore.updateJob(jobId, patch);
+				} catch (error) {
+					console.warn(`[job ${jobId}] progress write failed:`, error);
+				}
+			})
+			.finally(() => {
+				if (state.tail === next) state.inFlight = false;
+			});
+		state.tail = next;
+	}
+
+	/** Seal progress writes and wait for any in-flight async progress write
+	 *  to complete so terminal updates can never be overwritten by a late tick. */
+	async function sealAndDrainProgress(jobId: string, explicitState?: ProgressState): Promise<void> {
+		const state = explicitState ?? progressStates.get(jobId);
+		if (!state) return;
+		state.sealed = true;
+		await state.tail;
+	}
+
+	function makeLoopContext(
+		jobId: string,
+		chatId: string | undefined,
+		engine: PiEngine,
+		controller: AbortController,
+		progressState: ProgressState,
+	): LoopContext {
 		// Provider-qualified stamp: the engine's actual model — the only
 		// thing that ran (BYOK: no config-pin fallback stamps exist).
 		const model = `${engine.model.provider}:${engine.model.id}`;
-		// Real-kill wiring (2026-09 abort semantics): the controller is what
-		// the abort endpoint fires (agent/subagents/aborts.ts registry); the
-		// signal rides into every model call of the loop.
-		const controller = new AbortController();
-		registerJobAbort(jobId, controller);
+		const writeProgress = (patch: JobPatch) => enqueueProgress(jobId, progressState, patch);
 		return {
 			abortSignal: controller.signal,
 			chatId,
+			writeProgress,
 			onUsage: (step) => {
 				const next = accumulateJobUsage(usageTotals.get(jobId), model, step);
 				usageTotals.set(jobId, next);
-				progressWrite(jobStore.updateJob(jobId, { usage: next })); // merge patch — status untouched
+				writeProgress({ usage: next }); // merge patch — status untouched
 			},
 		};
 	}
@@ -173,9 +242,13 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 		return (await jobStore.getJob(jobId))?.status === "running";
 	}
 
-	/** The kind→runner map: one sub-agent loop per kind. Each kind's
-	 *  runner narrows the union input itself (dispatch-time inputs are
-	 *  kind-correct by construction; transcript fallbacks are cast after). */
+	/** Seal progress writes before recording a job error so no late activity
+	 *  tick can race the error/terminal write. */
+	async function recordJobError(jobId: string, error: string): Promise<void> {
+		await sealAndDrainProgress(jobId);
+		if (await stillRunning(jobId)) await jobStore.updateJob(jobId, { error });
+	}
+
 	/** The engine one job runs on: test override first (the old seam —
 	 *  tests swap scripted engines without touching deps), then the injected
 	 *  settings-resolved engineFor. undefined = the BYOK chain came up
@@ -201,6 +274,14 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 	};
 
 	async function runJob(jobId: string, input?: JobToolInput): Promise<void> {
+		try {
+			await runJobInner(jobId, input);
+		} catch (error) {
+			console.error(`[job ${jobId}] unexpected runner error:`, error);
+		}
+	}
+
+	async function runJobInner(jobId: string, input?: JobToolInput): Promise<void> {
 		const job = await jobStore.getJob(jobId);
 		if (!job) {
 			console.error(`[job ${jobId}] not found — nothing to run`);
@@ -213,7 +294,6 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 			await jobStore.updateJob(jobId, { status: "error", error: `unknown kind ${job.kind}`, activity: "failed" });
 			return;
 		}
-		const engine = await pickEngine(job.kind);
 		// The per-need refusal guards (BYOK 2026-09-22 / provider-key
 		// interlude 2026-09-25): no engine for the kind's tier, or the
 		// resolved engine's provider key gone — both refuse through the SAME
@@ -223,7 +303,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 		// pipeline resumes the lesson and the teacher reads the refusal
 		// instead of waiting forever on a job it already dispatched.
 		const refuse = async (reason: string): Promise<void> => {
-			if (await stillRunning(jobId)) await jobStore.updateJob(jobId, { error: reason });
+			await recordJobError(jobId, reason);
 			const resolved = (await resolveInput(job, input)) as
 				| ResearchToolInput
 				| DemoToolInput
@@ -252,6 +332,15 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 								};
 			await finishJob(jobId, failure);
 		};
+
+		let engine: PiEngine | undefined;
+		try {
+			engine = await pickEngine(job.kind);
+		} catch (err) {
+			const reason = err instanceof Error ? err.message : String(err);
+			await refuse(`Failed to resolve model engine: ${reason}`);
+			return;
+		}
 		if (!engine) {
 			const tier = ROLE_SLOT[KIND_ROLE[job.kind]];
 			const envelope = modelsNotConfigured([tier]);
@@ -263,23 +352,57 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 		// key may be gone — refuse the spawn BEFORE the loop, same
 		// convention (the injected check reads the key store; absent in
 		// engine-injecting tests).
-		const keyRefusal =
-			deps.providerKeyMissing?.(engine.model.provider, ROLE_SLOT[KIND_ROLE[job.kind]]) ?? null;
+		let keyRefusal: ProviderKeyMissing | null = null;
+		try {
+			keyRefusal = deps.providerKeyMissing?.(engine.model.provider, ROLE_SLOT[KIND_ROLE[job.kind]]) ?? null;
+		} catch (err) {
+			const reason = err instanceof Error ? err.message : String(err);
+			await refuse(`Failed to verify provider key: ${reason}`);
+			return;
+		}
 		if (keyRefusal) {
 			console.info(`[job ${jobId}] refused — ${JSON.stringify(keyRefusal)}`);
 			await refuse(keyRefusal.error);
 			return;
 		}
+
+		// Real-kill wiring (2026-09 abort semantics): register before entering
+		// try so finally ALWAYS unregisters this exact controller and drains
+		// any in-flight progress writes before flushing final usage.
+		const controller = new AbortController();
+		const progressState: ProgressState = {
+			sealed: false,
+			inFlight: false,
+			tail: Promise.resolve(),
+			abortSignal: controller.signal,
+		};
+		registerJobAbort(jobId, controller);
+		progressStates.set(jobId, progressState);
 		try {
-			await run(jobId, engine, input, await makeLoopContext(jobId, engine));
+			const loop = makeLoopContext(jobId, job.chatId, engine, controller, progressState);
+			await run(jobId, engine, input, loop);
 		} finally {
-			unregisterJobAbort(jobId);
+			unregisterJobAbort(jobId, controller);
+			try {
+				await sealAndDrainProgress(jobId, progressState);
+			} catch (error) {
+				console.warn(`[job ${jobId}] failed draining progress writes:`, error);
+			}
+			if (progressStates.get(jobId) === progressState) {
+				progressStates.delete(jobId);
+			}
 			// The last usage write may have been mid-flight when the loop died;
 			// persist what was folded (the abort path patches only status, so
 			// this never resurrects an aborted job — merge patch).
 			const usage = usageTotals.get(jobId);
-			if (usage) await jobStore.updateJob(jobId, { usage });
 			usageTotals.delete(jobId);
+			if (usage) {
+				try {
+					await jobStore.updateJob(jobId, { usage });
+				} catch (error) {
+					console.warn(`[job ${jobId}] failed flushing final usage:`, error);
+				}
+			}
 		}
 	}
 
@@ -313,6 +436,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 	 * Worker liveness ends after cleanup, not after a lesson consumes the result.
 	 */
 	async function finishJob(jobId: string, result: ResearchResult | DemoResult | VisualResult | PdfResult): Promise<void> {
+		await sealAndDrainProgress(jobId);
 		const job = await jobStore.getJob(jobId);
 		if (!job) return;
 		// Aborted mid-run (abortJob flips the record before
@@ -328,17 +452,25 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 		});
 		// The saved result now belongs to the session. Do not keep the worker,
 		// abort registration, or temporary resources alive behind a question.
-		void deliver(buildSubagentSteer(job, result)).catch((err: unknown) => {
+		try {
+			const delivered = deliver(buildSubagentSteer(job, result));
+			if (isPromiseLike(delivered)) {
+				void Promise.resolve(delivered).catch((err: unknown) => {
+					console.error(`[job ${jobId}] pending delivery:`, err);
+				});
+			}
+		} catch (err) {
 			console.error(`[job ${jobId}] pending delivery:`, err);
-		});
+		}
 	}
 
-	/** Chat-record + input resolution shared by all three runners. */
+	/** Chat-record + input resolution shared by all four runners. */
 	async function jobContext(jobId: string): Promise<{ job: JobRecord; chatId: string } | null> {
 		const job = await jobStore.getJob(jobId);
 		if (!job || job.status !== "running") return null;
 		const chat = await chatStore.getChat(job.chatId);
 		if (!chat) {
+			await sealAndDrainProgress(jobId);
 			await jobStore.updateJob(jobId, { status: "error", error: `Chat not found: ${job.chatId}`, activity: "failed" });
 			return null;
 		}
@@ -359,7 +491,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 
 		const input = (passedInput ?? await resolveInput(job, passedInput)) as ResearchToolInput | undefined;
 		if (!(typeof input?.question === "string" && input.question.trim())) {
-			await jobStore.updateJob(jobId, { error: "research question unavailable" });
+			await recordJobError(jobId, "research question unavailable");
 			await finishJob(jobId, { brief: "Research failed: the research question is unavailable.", sources: [] });
 			return;
 		}
@@ -378,10 +510,11 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 		// Per-job PDF dir (researcher PDF wave, 2026-10-07): web_fetch_pdf
 		// downloads land here; every pdf tool is scoped to it; it dies with
 		// the job (never enters the record).
-		const pdfDir = await fs.mkdtemp(path.join(os.tmpdir(), "lh-research-"));
+		let pdfDir: string | undefined;
 
 		try {
-			progressWrite(jobStore.updateJob(jobId, { activity: "researching" }));
+			pdfDir = await fs.mkdtemp(path.join(os.tmpdir(), "lh-research-"));
+			loop.writeProgress({ activity: "researching" });
 			const brief = await runResearcherAgent(prompt, {
 				engine: model,
 				search: deps.searchProvider,
@@ -391,12 +524,16 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 				// Money channel: each agent step is one model call — fold its
 				// usage into the record as it completes (progress write).
 				onUsage: (usage) => loop.onUsage(piUsageToStep(usage)),
-					onToolStart: (toolName, args) => {
-					const input = args as { query?: string; url?: string } | undefined;
-					if (typeof input?.url === "string" && (toolName === "web_fetch" || toolName === "web_fetch_pdf")) {
-						fetchedUrls.push(input.url);
+				onToolStart: (toolName, args) => {
+					const toolInput = args as { query?: string; url?: string } | undefined;
+					if (
+						typeof toolInput?.url === "string" &&
+						(toolName === "web_fetch" || toolName === "web_fetch_pdf") &&
+						fetchedUrls.length < MAX_FETCHED_URLS
+					) {
+						fetchedUrls.push(toolInput.url);
 					}
-					progressWrite(jobStore.updateJob(jobId, { activity: activityLine(toolName, input) }));
+					loop.writeProgress({ activity: activityLine(toolName, toolInput) });
 				},
 			});
 			if (!brief.trim()) throw new Error("the researcher produced no text");
@@ -408,10 +545,14 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 			// folded so far (flushed by runJob's finally).
 			if (loop.abortSignal.aborted) return;
 			const reason = err instanceof Error ? err.message : String(err);
-			if (await stillRunning(jobId)) await jobStore.updateJob(jobId, { error: reason });
+			await recordJobError(jobId, reason);
 			await finishJob(jobId, { brief: `Research failed: ${reason}`, sources: [] });
 		} finally {
-			await fs.rm(pdfDir, { recursive: true, force: true });
+			if (pdfDir) {
+				await fs.rm(pdfDir, { recursive: true, force: true }).catch((error: unknown) => {
+					console.warn(`[job ${jobId}] failed removing research temp dir:`, error);
+				});
+			}
 		}
 	}
 
@@ -432,7 +573,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 		const brief = typeof input?.brief === "string" ? input.brief : "";
 
 		try {
-			progressWrite(jobStore.updateJob(jobId, { activity: "building demo" }));
+			loop.writeProgress({ activity: "building demo" });
 			const result = await runDemoBuilder(
 				{ title, brief },
 				{
@@ -440,16 +581,16 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 					abortSignal: loop.abortSignal,
 					chatId: loop.chatId,
 					onUsage: (usage) => loop.onUsage(piUsageToStep(usage)),
-					onActivity: (line) => progressWrite(jobStore.updateJob(jobId, { activity: line })),
+					onActivity: (line) => loop.writeProgress({ activity: line }),
 				},
 			);
-			if (isDemoFailure(result) && await stillRunning(jobId))
-				await jobStore.updateJob(jobId, { error: result.notes ?? "demo build failed" });
+			if (loop.abortSignal.aborted) return;
+			if (isDemoFailure(result)) await recordJobError(jobId, result.notes ?? "demo build failed");
 			await finishJob(jobId, result);
 		} catch (err) {
 			if (loop.abortSignal.aborted) return;
 			const reason = err instanceof Error ? err.message : String(err);
-			if (await stillRunning(jobId)) await jobStore.updateJob(jobId, { error: reason });
+			await recordJobError(jobId, reason);
 			await finishJob(jobId, { title, html: "", tested: true, notes: `FAILED: ${reason}` });
 		}
 	}
@@ -473,10 +614,10 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 			// and rides into the maker bounded for storage.
 			let image: LearnerImage | undefined;
 			if (imagePath !== undefined) {
-				progressWrite(jobStore.updateJob(jobId, { activity: "loading image" }));
+				loop.writeProgress({ activity: "loading image" });
 				image = await loadLearnerImage(imagePath, loop.abortSignal);
 			}
-			progressWrite(jobStore.updateJob(jobId, { activity: image ? "annotating image" : "drawing figure" }));
+			loop.writeProgress({ activity: image ? "annotating image" : "drawing figure" });
 			const result = await runVisualMaker(
 				{ brief, image },
 				{
@@ -484,17 +625,17 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 					abortSignal: loop.abortSignal,
 					chatId: loop.chatId,
 					onUsage: (usage) => loop.onUsage(piUsageToStep(usage)),
-					onActivity: (line) => progressWrite(jobStore.updateJob(jobId, { activity: line })),
+					onActivity: (line) => loop.writeProgress({ activity: line }),
 				},
 			);
+			if (loop.abortSignal.aborted) return;
 			if (image && result.svg && await stillRunning(jobId)) await chatStore.saveImageSnapshot(job.chatId, image.snapshotId, image);
-			if (isVisualFailure(result) && await stillRunning(jobId))
-				await jobStore.updateJob(jobId, { error: result.notes ?? "visual build failed" });
+			if (isVisualFailure(result)) await recordJobError(jobId, result.notes ?? "visual build failed");
 			await finishJob(jobId, result);
 		} catch (err) {
 			if (loop.abortSignal.aborted) return;
 			const reason = err instanceof Error ? err.message : String(err);
-			if (await stillRunning(jobId)) await jobStore.updateJob(jobId, { error: reason });
+			await recordJobError(jobId, reason);
 			await finishJob(jobId, { svg: "", notes: `FAILED: ${reason}` });
 		}
 	}
@@ -512,29 +653,29 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 		const { job } = ctx;
 
 		const input = (passedInput ?? await resolveInput(job, passedInput)) as PdfToolInput | undefined;
-		const path = typeof input?.path === "string" && input.path.trim() ? input.path.trim() : "";
+		const pdfPath = typeof input?.path === "string" && input.path.trim() ? input.path.trim() : "";
 		const question = typeof input?.question === "string" ? input.question : "";
 
 		try {
-			progressWrite(jobStore.updateJob(jobId, { activity: "reading pdf" }));
+			loop.writeProgress({ activity: "reading pdf" });
 			const result = await runPdfReaderAgent(
-				{ path, question },
-			{
-				engine: model,
-				abortSignal: loop.abortSignal,
-				chatId: loop.chatId,
-				onUsage: (usage) => loop.onUsage(piUsageToStep(usage)),
-				onActivity: (line) => progressWrite(jobStore.updateJob(jobId, { activity: line })),
-			},
+				{ path: pdfPath, question },
+				{
+					engine: model,
+					abortSignal: loop.abortSignal,
+					chatId: loop.chatId,
+					onUsage: (usage) => loop.onUsage(piUsageToStep(usage)),
+					onActivity: (line) => loop.writeProgress({ activity: line }),
+				},
 			);
-			if (isPdfFailure(result) && await stillRunning(jobId))
-				await jobStore.updateJob(jobId, { error: result.brief.replace(/^PDF failed:\s*/i, "") });
+			if (loop.abortSignal.aborted) return;
+			if (isPdfFailure(result)) await recordJobError(jobId, result.brief.replace(/^PDF failed:\s*/i, ""));
 			await finishJob(jobId, result);
 		} catch (err) {
 			if (loop.abortSignal.aborted) return;
 			const reason = err instanceof Error ? err.message : String(err);
-			if (await stillRunning(jobId)) await jobStore.updateJob(jobId, { error: reason });
-			await finishJob(jobId, { path, question, brief: `PDF failed: ${reason}`, pagesRead: [], pagesConsulted: [] });
+			await recordJobError(jobId, reason);
+			await finishJob(jobId, { path: pdfPath, question, brief: `PDF failed: ${reason}`, pagesRead: [], pagesConsulted: [] });
 		}
 	}
 
@@ -559,7 +700,11 @@ function isPdfFailure(result: PdfResult): boolean {
 
 /** The activity line shown in the UI: `web_search: "query"` / `web_fetch: host`. */
 function activityLine(toolName: string, input: { query?: string; url?: string } | undefined): string {
-	if (toolName === "web_search") return `web_search: "${input?.query ?? ""}"`;
+	if (toolName === "web_search") {
+		const raw = typeof input?.query === "string" ? input.query : "";
+		const query = raw.length > MAX_ACTIVITY_QUERY_CHARS ? `${raw.slice(0, MAX_ACTIVITY_QUERY_CHARS)}…` : raw;
+		return `web_search: "${query}"`;
+	}
 	if (toolName === "web_fetch") return `web_fetch: ${hostOf(input?.url)}`;
 	return toolName;
 }
@@ -582,9 +727,9 @@ export function parseSources(brief: string, fetchedUrls: string[]): ResearchResu
 	for (const match of brief.matchAll(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g)) {
 		const title = (match[1] ?? "").trim();
 		const url = match[2]!;
-		if (!title || seen.has(url)) continue;
+		if (!title || seen.has(url) || !isWebSourceUrl(url)) continue;
 		seen.add(url);
-		sources.push({ title, url });
+		sources.push({ title: title.slice(0, 300), url });
 	}
 	if (sources.length === 0) {
 		for (const url of fetchedUrls) {

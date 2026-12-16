@@ -156,6 +156,61 @@ export function createVisualTools(): Record<string, Tool> {
 	};
 }
 
+/** Hard bounds for visual-maker outputs, turns, tool fanout, and renders. */
+export const MAX_VISUAL_SVG_BYTES = 512 * 1024;
+const DEFAULT_MAX_ITERATIONS = 8;
+const MAX_ALLOWED_ITERATIONS = 24;
+const MAX_TOOL_CALLS_PER_TURN = 16;
+const MAX_SNIPPET_LINE_CHARS = 240;
+const MAX_SNIPPET_WORDS = 32;
+const MAX_VISUAL_NOTES_CHARS = 4_000;
+const RENDER_SVG_TIMEOUT_MS = 30_000;
+
+function createAbortError(): Error {
+	const err = new Error("aborted");
+	err.name = "AbortError";
+	return err;
+}
+
+function isAbortError(err: unknown): boolean {
+	return err instanceof Error && err.name === "AbortError";
+}
+
+function clampInt(value: number | undefined, fallback: number, min: number, max: number): number {
+	if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+	return Math.max(min, Math.min(max, Math.floor(value)));
+}
+
+async function renderSvgBounded(
+	renderFn: () => Promise<Buffer>,
+	signal?: AbortSignal,
+	timeoutMs = RENDER_SVG_TIMEOUT_MS,
+): Promise<Buffer> {
+	if (signal?.aborted) throw createAbortError();
+	const pending = Promise.resolve().then(renderFn);
+	// Avoid unhandled rejection if abort/timeout wins the race.
+	void pending.catch(() => undefined);
+
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let onAbort: (() => void) | undefined;
+	try {
+		return await Promise.race([
+			pending,
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(() => reject(new Error(`SVG rendering timed out after ${timeoutMs}ms`)), timeoutMs);
+				timer.unref?.();
+				if (signal) {
+					onAbort = () => reject(createAbortError());
+					signal.addEventListener("abort", onAbort, { once: true });
+				}
+			}),
+		]);
+	} finally {
+		if (timer) clearTimeout(timer);
+		if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+	}
+}
+
 const LOOK_MESSAGE =
 	"Here is the current render of your SVG — inspect it critically (geometry, labels, clipping, readability):";
 const UNLOOKED_FINISH_MESSAGE =
@@ -164,7 +219,7 @@ const UNLOOKED_FINISH_MESSAGE =
 export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerOptions = {}): Promise<VisualResult> {
 	const headless = opts.headless ?? getHeadless();
 	const brief = input.brief.trim() || "(no brief)";
-	const maxIterations = opts.maxIterations ?? 8;
+	const maxIterations = clampInt(opts.maxIterations, DEFAULT_MAX_ITERATIONS, 1, MAX_ALLOWED_ITERATIONS);
 
 	const reason = headless.unavailableReason();
 	if (reason) {
@@ -197,25 +252,13 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 	].join("\n");
 
 	let messages: Message[] = [{ role: "user", content: prompt, timestamp: Date.now() }];
-	if (learnerImage) {
-		const shown = await processImage(Buffer.from(learnerImage.data, "base64"), learnerImage.mimeType, {
-			resizeOptions: engine.model.inputLimits?.images?.resize,
-		});
-		if (!shown.ok) return { svg: "", notes: `FAILED: showing the learner's image to the maker failed — ${shown.message}` };
-		messages = [
-			{
-				role: "user",
-				content: [
-					{ type: "text", text: [prompt, ...shown.hints].join("\n") },
-					{ type: "image", data: shown.data, mimeType: shown.mimeType },
-				],
-				timestamp: Date.now(),
-			},
-		];
-	}
 	/** Render-only embedding; persisted SVGs keep the small placeholder. */
 	const embed = (svg: string): string => learnerImage ? embedLearnerImage(svg, learnerImage) : svg;
-	const render = (svg: string) => headless.renderSvg(embed(svg), learnerImage ? { nativeOnly: true } : undefined);
+	const render = (svg: string) =>
+		renderSvgBounded(
+			() => headless.renderSvg(embed(svg), learnerImage ? { nativeOnly: true } : undefined),
+			opts.abortSignal,
+		);
 	/** Image mode: the problem with an SVG that doesn't place the picture
 	 *  exactly once (null = fine, and always fine without an image). */
 	const placementProblem = (svg: string): string | null => {
@@ -229,7 +272,28 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 	let captureError: unknown;
 
 	try {
+		if (opts.abortSignal?.aborted) throw createAbortError();
+		if (learnerImage) {
+			opts.abortSignal?.throwIfAborted();
+			const shown = await processImage(Buffer.from(learnerImage.data, "base64"), learnerImage.mimeType, {
+				resizeOptions: engine.model.inputLimits?.images?.resize,
+			});
+			opts.abortSignal?.throwIfAborted();
+			if (!shown.ok) return { svg: "", notes: `FAILED: showing the learner's image to the maker failed — ${shown.message}` };
+			messages = [
+				{
+					role: "user",
+					content: [
+						{ type: "text", text: [prompt, ...shown.hints].join("\n") },
+						{ type: "image", data: shown.data, mimeType: shown.mimeType },
+					],
+					timestamp: Date.now(),
+				},
+			];
+		}
+
 		for (let iteration = 0; iteration < maxIterations; iteration++) {
+			opts.abortSignal?.throwIfAborted();
 			// One model call per iteration (streamSimple, no agent loop — this
 			// loop owns tool execution and the image-in-the-loop injection).
 			const result = await streamOnce(
@@ -262,6 +326,7 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 					try {
 						png = await render(currentSvg);
 					} catch (err) {
+						if (opts.abortSignal?.aborted || isAbortError(err)) throw err;
 						const msg = err instanceof Error ? err.message : String(err);
 						return { svg: "", notes: `FAILED: rendering the final SVG failed — ${msg}` };
 					}
@@ -288,11 +353,34 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 
 			const toolResults: ToolResultMessage[] = [];
 			let renderImage: Extract<ProcessImageResult, { ok: true }> | null = null; // appended AFTER the tool results
-			for (const call of toolCalls) {
+			for (let callIdx = 0; callIdx < toolCalls.length; callIdx++) {
+				const call = toolCalls[callIdx]!;
+				opts.abortSignal?.throwIfAborted();
+				if (callIdx >= MAX_TOOL_CALLS_PER_TURN) {
+					toolResults.push(
+						toolText(call.id, call.name, `ERROR: too many tool calls in one turn (max ${MAX_TOOL_CALLS_PER_TURN}).`),
+					);
+					continue;
+				}
+				const args = (call.arguments && typeof call.arguments === "object"
+					? call.arguments
+					: {}) as Record<string, unknown>;
+
 				if (call.name === "write_svg") {
-					const svg = (call.arguments as { svg?: unknown }).svg;
+					const svg = args.svg;
 					if (typeof svg !== "string" || !svg.includes("<svg")) {
 						toolResults.push(toolText(call.id, call.name, "ERROR: expected a complete <svg>…</svg> document in the `svg` field."));
+						continue;
+					}
+					const bytes = Buffer.byteLength(svg, "utf8");
+					if (bytes > MAX_VISUAL_SVG_BYTES) {
+						toolResults.push(
+							toolText(
+								call.id,
+								call.name,
+								`ERROR: SVG (${(bytes / 1024).toFixed(1)} KB) exceeds the ${Math.round(MAX_VISUAL_SVG_BYTES / 1024)} KB size limit — simplify the markup.`,
+							),
+						);
 						continue;
 					}
 					const problem = placementProblem(svg);
@@ -301,25 +389,26 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 						continue;
 					}
 					currentSvg = svg;
-					opts.onActivity?.(`write_svg: ${(svg.length / 1024).toFixed(1)} KB`);
-					toolResults.push(toolText(call.id, call.name, `Saved (${svg.length} bytes). Call render_svg to look at it.`));
+					opts.onActivity?.(`write_svg: ${(bytes / 1024).toFixed(1)} KB`);
+					toolResults.push(toolText(call.id, call.name, `Saved (${bytes} bytes). Call render_svg to look at it.`));
 				} else if (call.name === "edit_svg") {
-					const edit = call.arguments as { old_text?: unknown; new_text?: unknown };
 					if (!currentSvg) {
 						toolResults.push(toolText(call.id, call.name, "ERROR: nothing to edit — call write_svg first."));
 						continue;
 					}
-					if (typeof edit.old_text !== "string" || typeof edit.new_text !== "string" || !edit.old_text) {
+					if (typeof args.old_text !== "string" || typeof args.new_text !== "string" || !args.old_text) {
 						toolResults.push(toolText(call.id, call.name, "ERROR: expected old_text (non-empty) and new_text strings."));
 						continue;
 					}
-					const occurrences = currentSvg.split(edit.old_text).length - 1;
+					const oldText = args.old_text;
+					const newText = args.new_text;
+					const occurrences = currentSvg.split(oldText).length - 1;
 					if (occurrences === 0) {
 						toolResults.push(
 							toolText(
 								call.id,
 								call.name,
-								`ERROR: old_text not found. Closest line for reference:\n${snippetAround(currentSvg, edit.old_text)}`,
+								`ERROR: old_text not found. Closest line for reference:\n${snippetAround(currentSvg, oldText)}`,
 							),
 						);
 						continue;
@@ -330,7 +419,19 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 						);
 						continue;
 					}
-					const edited: string = currentSvg.replace(edit.old_text, edit.new_text);
+					// Use callback replacement so literal `$&` / `$'` / `$$` in SVG labels are never interpolated.
+					const edited: string = currentSvg.replace(oldText, () => newText);
+					const editedBytes = Buffer.byteLength(edited, "utf8");
+					if (editedBytes > MAX_VISUAL_SVG_BYTES) {
+						toolResults.push(
+							toolText(
+								call.id,
+								call.name,
+								`ERROR: edit not applied — resulting SVG (${(editedBytes / 1024).toFixed(1)} KB) exceeds the ${Math.round(MAX_VISUAL_SVG_BYTES / 1024)} KB size limit.`,
+							),
+						);
+						continue;
+					}
 					const problem = placementProblem(edited);
 					if (problem) {
 						toolResults.push(toolText(call.id, call.name, `ERROR: edit not applied — ${problem}.`));
@@ -354,6 +455,8 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 						opts.onActivity?.("render_svg: inspecting render");
 						toolResults.push(toolText(call.id, call.name, "Rendered — the PNG follows in the next message. Look at it."));
 					} catch (err) {
+						// Never swallow a real abort as a recoverable render error.
+						if (opts.abortSignal?.aborted || isAbortError(err)) throw err;
 						const msg = err instanceof Error ? err.message : String(err);
 						opts.onActivity?.("render_svg: render error");
 						toolResults.push(toolText(call.id, call.name, `RENDER ERROR (the SVG may be malformed): ${msg}. Fix it with write_svg and render again.`));
@@ -381,7 +484,7 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 		}
 	} catch (err) {
 		captureError = err;
-		const msg = err instanceof Error ? err.message : String(err);
+		const msg = opts.abortSignal?.aborted || isAbortError(err) ? "aborted" : (err instanceof Error ? err.message : String(err));
 		return { svg: "", notes: `FAILED: the maker crashed — ${msg}` };
 	} finally {
 		capture?.finish(captureError);
@@ -419,6 +522,7 @@ async function streamOnce(
 	onProviderStreamEvent?: ProviderEventObserver,
 	capture?: BackgroundCapture,
 ): Promise<AssistantMessage> {
+	if (abortSignal?.aborted) throw createAbortError();
 	// 0.87.1: provider-facing contexts are TranscriptContexts — the prompt
 	// and tool declarations fold into a leading system message.
 	// normalizeContext is the library's only Context→TranscriptContext entry.
@@ -433,27 +537,28 @@ async function streamOnce(
 		if (event.type === "error") {
 			capture?.reply(event.error);
 			if (event.reason === "aborted") {
-				const err = new Error("aborted");
-				err.name = "AbortError";
-				throw err;
+				throw createAbortError();
 			}
 			throw new Error(event.error.errorMessage ?? "the model call failed");
 		}
 	}
+	if (abortSignal?.aborted) throw createAbortError();
 	throw new Error("the model stream ended without a result");
 }
 
 /** A 3-line numbered context window around the closest fuzzy match for a
  *  failed edit — enough for the model to see what went wrong and retry
- *  (the pi svg_tools snippetAround semantics). */
+ *  (the pi svg_tools snippetAround semantics). Bounded per line so minified
+ *  single-line SVGs never flood the tool-result context. */
 function snippetAround(svg: string, target: string): string {
-	const words = target.trim().split(/\s+/).filter(Boolean);
+	const words = target.trim().split(/\s+/).filter(Boolean).slice(0, MAX_SNIPPET_WORDS);
 	if (words.length === 0) return "(empty old_text)";
 	const lines = svg.split("\n");
 	let bestAt = -1;
 	let bestScore = -1;
 	for (let i = 0; i < lines.length; i++) {
-		const score = words.filter((w) => lines[i]!.includes(w)).length;
+		const line = lines[i]!;
+		const score = words.filter((w) => line.includes(w)).length;
 		if (score > bestScore) {
 			bestScore = score;
 			bestAt = i;
@@ -464,7 +569,10 @@ function snippetAround(svg: string, target: string): string {
 	const to = Math.min(lines.length, bestAt + 2);
 	return lines
 		.slice(from, to)
-		.map((line, idx) => `${from + idx + 1} | ${line}`)
+		.map((line, idx) => {
+			const bounded = line.length > MAX_SNIPPET_LINE_CHARS ? `${line.slice(0, MAX_SNIPPET_LINE_CHARS)}…` : line;
+			return `${from + idx + 1} | ${bounded}`;
+		})
 		.join("\n");
 }
 
@@ -475,5 +583,8 @@ function finish(svg: string | null, finalText: string, image?: LearnerImage): Vi
 			notes: `FAILED: the maker never wrote an SVG.${finalText ? ` (${finalText.slice(0, 300)})` : ""}`,
 		};
 	}
-	return { svg, notes: finalText || undefined, ...(image ? { image: { path: image.path, snapshotId: image.snapshotId } } : {}) };
+	const notes = finalText
+		? (finalText.length > MAX_VISUAL_NOTES_CHARS ? `${finalText.slice(0, MAX_VISUAL_NOTES_CHARS)}…` : finalText)
+		: undefined;
+	return { svg, notes, ...(image ? { image: { path: image.path, snapshotId: image.snapshotId } } : {}) };
 }
