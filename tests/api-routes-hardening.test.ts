@@ -218,7 +218,7 @@ describe("GET /api/attachments/[id]/[filename] hardening", () => {
 			const res = await attachmentRequest(saved.id, encodeURIComponent(saved.filename), owner);
 			assert.equal(res.status, 404, `owner=${String(owner)}`);
 			assert.equal(res.headers.get("Cache-Control"), "no-store");
-			assert.deepEqual(await res.json(), { error: "Attachment not found or expired." });
+			assert.deepEqual(await res.json(), { error: "Attachment not found." });
 		}
 
 		// Malformed percent-encoding, path traversal, null bytes, double-encoding, and bad ids
@@ -250,13 +250,25 @@ describe("GET /api/attachments/[id]/[filename] hardening", () => {
 			assert.equal(res.headers.get("Cache-Control"), "no-store", label);
 		}
 
-		// Expired attachment (> 7 days old) returns 404 and is purged from disk
+		// Attachments older than 7 days remain readable by default (no auto-delete),
+		// and expire + purge only when ATTACHMENT_TTL_DAYS is explicitly opted in.
 		const filePath = path.join(ownerRoot, "uploads", saved.id, saved.filename);
 		const expiredDate = new Date(Date.now() - ATTACHMENT_TTL_MS - 60_000);
 		fs.utimesSync(filePath, expiredDate, expiredDate);
-		const expiredRes = await attachmentRequest(saved.id, encodeURIComponent(saved.filename), OWNER_A);
-		assert.equal(expiredRes.status, 404, "expired attachment returns 404");
-		assert.equal(fs.existsSync(filePath), false, "expired attachment is removed on access");
+		const stillPresentRes = await attachmentRequest(saved.id, encodeURIComponent(saved.filename), OWNER_A);
+		assert.equal(stillPresentRes.status, 200, "older attachment stays readable without ATTACHMENT_TTL_DAYS");
+		assert.equal(fs.existsSync(filePath), true, "older attachment is not deleted by default");
+
+		const prevTtlDays = process.env.ATTACHMENT_TTL_DAYS;
+		process.env.ATTACHMENT_TTL_DAYS = "7";
+		try {
+			const expiredRes = await attachmentRequest(saved.id, encodeURIComponent(saved.filename), OWNER_A);
+			assert.equal(expiredRes.status, 404, "opt-in expired attachment returns 404");
+			assert.equal(fs.existsSync(filePath), false, "opt-in expired attachment is removed on access");
+		} finally {
+			if (prevTtlDays === undefined) delete process.env.ATTACHMENT_TTL_DAYS;
+			else process.env.ATTACHMENT_TTL_DAYS = prevTtlDays;
+		}
 	});
 
 	it("integrates Proxy session verification with GET /api/attachments/[id]/[filename]", async () => {
