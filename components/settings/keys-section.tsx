@@ -55,6 +55,7 @@ export interface ProviderKeyInfo {
 interface KeysResponse {
 	keys: AuthKeyStatus[];
 	providers?: ProviderKeyInfo[];
+	managedByOperator?: boolean;
 }
 
 /** The custom endpoint's non-secret status (GET /api/custom-provider). */
@@ -372,6 +373,7 @@ export function KeysSection({
 }) {
 	const [statuses, setStatuses] = useState<AuthKeyStatus[] | null>(null);
 	const [providers, setProviders] = useState<ProviderKeyInfo[] | undefined>(undefined);
+	const [managedByOperator, setManagedByOperator] = useState(false);
 	const [loading, setLoading] = useState(true);
 	/** The unfolded row (its id), null = all folded. Seeded by the
 	 *  deep-link (initialRow) and re-followed when it retargets. */
@@ -389,7 +391,7 @@ export function KeysSection({
 	const editorScopeRef = useRef<HTMLDivElement>(null);
 	useInteractionLayer({
 		kind: "view", rootRef: editorScopeRef,
-		enabled: openRow !== null || adding !== null || addingCustom,
+		enabled: !managedByOperator && (openRow !== null || adding !== null || addingCustom),
 		onClose: () => {
 			setOpenRow(null);
 			setAdding(null);
@@ -404,14 +406,27 @@ export function KeysSection({
 	};
 
 	const reload = async () => {
+		let operatorManaged = false;
 		try {
 			const body = (await fetch("/api/keys").then((r) => r.json())) as KeysResponse;
+			operatorManaged = body.managedByOperator === true;
+			setManagedByOperator(operatorManaged);
 			setStatuses(body.keys ?? []);
 			if (body.providers) setProviders(body.providers);
 		} catch {
+			setManagedByOperator(false);
 			setStatuses([]);
 		} finally {
 			setLoading(false);
+		}
+		if (operatorManaged) {
+			setOpenRow(null);
+			setAdding(null);
+			setAddingEditors([]);
+			setAddingCustom(false);
+			setCustomEditorMounted(false);
+			setCustom(null);
+			return;
 		}
 		// Best-effort and independent: the custom endpoint's status must never
 		// blank the provider-key list above if its fetch fails.
@@ -430,8 +445,8 @@ export function KeysSection({
 	// same while-open pattern the dialog's section nav uses) unfolds the
 	// named row; a fresh mount seeds it via the useState initializer.
 	useEffect(() => {
-		if (initialRow !== undefined) setOpenRow(initialRow);
-	}, [initialRow]);
+		if (initialRow !== undefined && !managedByOperator) setOpenRow(initialRow);
+	}, [initialRow, managedByOperator]);
 
 	async function saveKey(id: string, value: string): Promise<string | null> {
 		const res = await fetch(`/api/keys/${id}`, {
@@ -486,90 +501,101 @@ export function KeysSection({
 	return (
 		<div ref={editorScopeRef} className="contents">
 			<SettingsGroup label="Model API keys" testid="group-provider-keys">
-				{providerRows.map((status) => (
-					<KeyTableRow
-						key={status.id}
-						label={providerKeyLabel(status.id, providers) ?? status.info?.label ?? status.id}
-						docsUrl={status.info?.docsUrl}
-						status={status}
-						expanded={openRow === status.id}
-						onToggle={() => setOpenRow(openRow === status.id ? null : status.id)}
-						onSave={async (v) => {
-							const err = await saveKey(status.id, v);
-							if (!err) setOpenRow(null); // fold on success — rest state
-							return err;
-						}}
-						onCancel={() => setOpenRow(null)}
-						onDelete={() => deleteKey(status.id)}
-						testid={`key-${status.id.toLowerCase()}`}
-					/>
-				))}
-				{custom?.baseUrl && (
-					<CustomEndpointRow
-						status={custom}
-						expanded={addingCustom}
-						onToggle={() => { setCustomEditorMounted(true); setAddingCustom((v) => !v); }}
-					/>
+				{managedByOperator ? (
+					<p
+						data-testid="operator-managed-keys-notice"
+						className="rounded-sm border border-border/60 bg-card/40 px-2.5 py-2 text-xs leading-relaxed text-muted-foreground"
+					>
+						Model API keys and custom endpoints are managed by the operator — the default model is already configured.
+					</p>
+				) : (
+					<>
+						{providerRows.map((status) => (
+							<KeyTableRow
+								key={status.id}
+								label={providerKeyLabel(status.id, providers) ?? status.info?.label ?? status.id}
+								docsUrl={status.info?.docsUrl}
+								status={status}
+								expanded={openRow === status.id}
+								onToggle={() => setOpenRow(openRow === status.id ? null : status.id)}
+								onSave={async (v) => {
+									const err = await saveKey(status.id, v);
+									if (!err) setOpenRow(null); // fold on success — rest state
+									return err;
+								}}
+								onCancel={() => setOpenRow(null)}
+								onDelete={() => deleteKey(status.id)}
+								testid={`key-${status.id.toLowerCase()}`}
+							/>
+						))}
+						{custom?.baseUrl && (
+							<CustomEndpointRow
+								status={custom}
+								expanded={addingCustom}
+								onToggle={() => { setCustomEditorMounted(true); setAddingCustom((v) => !v); }}
+							/>
+						)}
+						{customEditorMounted && (
+							<div hidden={!addingCustom} inert={!addingCustom} style={{ display: addingCustom ? undefined : "none" }}>
+							<CustomEndpointEditor
+								active={addingCustom}
+								revision0={custom?.revision ?? ""}
+								authMode0={custom?.authMode ?? "keyless"}
+								keySource0={custom?.keySource ?? "none"}
+								keyReuseRequired0={custom?.keyReuseRequired ?? false}
+								onReload={async () => { await reload(); discardCustomEditor(); }}
+								baseUrl0={custom?.baseUrl ?? ""}
+								keyPresent={custom?.keyPresent ?? false}
+								models={custom?.models ?? []}
+								overrides={custom?.overrides ?? {}}
+								manualModels0={custom?.manualModels ?? []}
+								onSaved={async () => {
+									discardCustomEditor();
+									await reload();
+									notifySettingsSaved("keys");
+								}}
+								onPinsSaved={async () => {
+									await reload();
+									notifySettingsSaved("keys");
+								}}
+								onDelete={disconnectCustom}
+								onCancel={discardCustomEditor}
+							/>
+							</div>
+						)}
+						{providers !== undefined && (
+							<AddProviderRow
+								addable={custom?.baseUrl ? addable : [...addable, CUSTOM_PROVIDER_INFO]}
+								onPick={(p) => {
+									setAddError(null);
+									if (p.id === CUSTOM_PROVIDER.id) {
+										setAdding(null);
+										setCustomEditorMounted(true);
+										setAddingCustom(true);
+									} else {
+										setAddingCustom(false);
+										setAddingEditors(editors => editors.some(provider => provider.id === p.id) ? editors : [...editors, p]);
+										setAdding(p);
+									}
+								}}
+							/>
+						)}
+						{addingEditors.map(provider => (
+							<div key={provider.id} hidden={adding?.id !== provider.id} inert={adding?.id !== provider.id}
+								style={{ display: adding?.id === provider.id ? undefined : "none" }}
+								className="flex items-center gap-2 rounded-sm px-1 py-1.5" data-testid={`key-${provider.id}-editor`}>
+								<span className="shrink-0 font-ui text-xs text-foreground">{provider.label}</span>
+								<AddProviderEditor provider={provider} active={adding?.id === provider.id} onSave={(v) => void saveNewProvider(provider, v)} onCancel={() => discardProviderEditor(provider.id)} error={addError} />
+							</div>
+						))}
+						{unknownRows.length > 0 && <div data-testid="group-unknown-keys">
+							{unknownRows.map((status) => <div key={status.id} data-testid={`unknown-${status.id}`} className="flex items-center justify-between gap-3 px-1 py-1.5 opacity-40">
+								<span className="font-mono text-xs text-foreground">{status.id}</span>
+								<span className="font-mono text-[11px] text-muted-foreground">{status.masked}</span>
+							</div>)}
+						</div>}
+					</>
 				)}
-				{customEditorMounted && (
-					<div hidden={!addingCustom} inert={!addingCustom} style={{ display: addingCustom ? undefined : "none" }}>
-					<CustomEndpointEditor
-						active={addingCustom}
-						revision0={custom?.revision ?? ""}
-						authMode0={custom?.authMode ?? "keyless"}
-						keySource0={custom?.keySource ?? "none"}
-						keyReuseRequired0={custom?.keyReuseRequired ?? false}
-						onReload={async () => { await reload(); discardCustomEditor(); }}
-						baseUrl0={custom?.baseUrl ?? ""}
-						keyPresent={custom?.keyPresent ?? false}
-						models={custom?.models ?? []}
-						overrides={custom?.overrides ?? {}}
-						manualModels0={custom?.manualModels ?? []}
-						onSaved={async () => {
-							discardCustomEditor();
-							await reload();
-							notifySettingsSaved("keys");
-						}}
-						onPinsSaved={async () => {
-							await reload();
-							notifySettingsSaved("keys");
-						}}
-						onDelete={disconnectCustom}
-						onCancel={discardCustomEditor}
-					/>
-					</div>
-				)}
-				{providers !== undefined && (
-					<AddProviderRow
-						addable={custom?.baseUrl ? addable : [...addable, CUSTOM_PROVIDER_INFO]}
-						onPick={(p) => {
-							setAddError(null);
-							if (p.id === CUSTOM_PROVIDER.id) {
-								setAdding(null);
-								setCustomEditorMounted(true);
-								setAddingCustom(true);
-							} else {
-								setAddingCustom(false);
-								setAddingEditors(editors => editors.some(provider => provider.id === p.id) ? editors : [...editors, p]);
-								setAdding(p);
-							}
-						}}
-					/>
-				)}
-				{addingEditors.map(provider => (
-					<div key={provider.id} hidden={adding?.id !== provider.id} inert={adding?.id !== provider.id}
-						style={{ display: adding?.id === provider.id ? undefined : "none" }}
-						className="flex items-center gap-2 rounded-sm px-1 py-1.5" data-testid={`key-${provider.id}-editor`}>
-						<span className="shrink-0 font-ui text-xs text-foreground">{provider.label}</span>
-						<AddProviderEditor provider={provider} active={adding?.id === provider.id} onSave={(v) => void saveNewProvider(provider, v)} onCancel={() => discardProviderEditor(provider.id)} error={addError} />
-					</div>
-				))}
-				{unknownRows.length > 0 && <div data-testid="group-unknown-keys">
-					{unknownRows.map((status) => <div key={status.id} data-testid={`unknown-${status.id}`} className="flex items-center justify-between gap-3 px-1 py-1.5 opacity-40">
-						<span className="font-mono text-xs text-foreground">{status.id}</span>
-						<span className="font-mono text-[11px] text-muted-foreground">{status.masked}</span>
-					</div>)}
-				</div>}
 			</SettingsGroup>
 
 			<SettingsGroup label="Subscriptions" testid="group-subscriptions">
@@ -581,7 +607,7 @@ export function KeysSection({
 			</SettingsGroup>
 
 			{(["Dictation", "Search"] as const).map((label) => <SettingsGroup key={label} label={label} testid={label === "Dictation" ? "group-dictation" : "group-search"}>
-				{toolRows.filter((status) => label === "Dictation" ? status.id === "DEEPGRAM_API_KEY" : status.id !== "DEEPGRAM_API_KEY").map((status) => (
+				{!managedByOperator && toolRows.filter((status) => label === "Dictation" ? status.id === "DEEPGRAM_API_KEY" : status.id !== "DEEPGRAM_API_KEY").map((status) => (
 					<KeyTableRow
 						key={status.id}
 						label={status.info?.label ?? status.id}
@@ -601,15 +627,26 @@ export function KeysSection({
 				))}
 				{label === "Dictation" && <>
 					<DictationLanguageSetting />
-					<p data-testid="dictation-setup-hint" className="px-1 text-[11px] leading-relaxed text-muted-foreground/70">
-						Create a <a
-							href="https://console.deepgram.com/"
-							target="_blank"
-							rel="noreferrer"
-							className="underline underline-offset-2 hover:text-foreground"
-						>Deepgram API key</a> with the Member role or higher, then add it above.
-					</p>
+					{managedByOperator ? (
+						<p data-testid="operator-managed-dictation-notice" className="px-1 text-[11px] leading-relaxed text-muted-foreground/70">
+							Dictation API keys are managed by the operator.
+						</p>
+					) : (
+						<p data-testid="dictation-setup-hint" className="px-1 text-[11px] leading-relaxed text-muted-foreground/70">
+							Create a <a
+								href="https://console.deepgram.com/"
+								target="_blank"
+								rel="noreferrer"
+								className="underline underline-offset-2 hover:text-foreground"
+							>Deepgram API key</a> with the Member role or higher, then add it above.
+						</p>
+					)}
 				</>}
+				{label === "Search" && managedByOperator && (
+					<p data-testid="operator-managed-search-notice" className="px-1 text-[11px] leading-relaxed text-muted-foreground/70">
+						Search API keys are managed by the operator.
+					</p>
+				)}
 			</SettingsGroup>)}
 
 		</div>
