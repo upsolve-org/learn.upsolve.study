@@ -35,7 +35,7 @@ export type DraftPick = { id: string; name: string; statement: string };
  * server-side (per-session models, owner 2026-09-28).
  */
 
-const DOCK = "mx-auto w-full max-w-[46rem] px-4";
+const DOCK = "mx-auto w-full max-w-[46rem] px-3 sm:px-4";
 
 /**
  * Create, safely hand over the full opening text, then return a short
@@ -77,6 +77,7 @@ export function DraftShell({
 	onChange,
 	onSend,
 	startError = false,
+	pickerError,
 	setupCta,
 	mode = "teach",
 	picks = [],
@@ -89,6 +90,7 @@ export function DraftShell({
 	onChange: (v: string) => void;
 	onSend: () => void;
 	startError?: boolean;
+	pickerError?: string;
 	/** The practice draft (owner, 2026-10-04): ?mode=practice — the
 	 *  created session carries kind:"practice" and the copy changes
 	 *  (the practice agent opens; no probing). */
@@ -132,14 +134,26 @@ export function DraftShell({
 	// round, owner 2026-10-01): the spoken text is deferred in the run's
 	// buffer — Enter must reach the finish-first send, not be gated out by
 	// an empty textarea. Nothing said → the send no-ops.
-	const canSend = text.trim().length > 0 || dictation.active;
+	const canSend = !busy && (text.trim().length > 0 || dictation.active);
+	const busyRef = useRef(busy);
+	busyRef.current = busy;
+	const finishingRef = useRef(false);
 	/* FINISH DICTATION FIRST (owner, 2026-10-01): stop the run, let the
 	 * last finals land through onChange, THEN call the parent's send —
 	 * which reads its REF mirror, so the post-await timing of React's
 	 * re-render cannot eat the dictated tail. */
 	const handleSend = () => {
+		if (busyRef.current || finishingRef.current) return;
 		if (dictation.active) {
-			void dictation.finish().then(onSend);
+			finishingRef.current = true;
+			void dictation
+				.finish()
+				.finally(() => {
+					finishingRef.current = false;
+				})
+				.then(() => {
+					if (!busyRef.current) onSend();
+				});
 			return;
 		}
 		onSend();
@@ -164,7 +178,7 @@ export function DraftShell({
 		 * (the only pointer-events-auto spot), the empty state carrying the
 		 * orientation. The chain picker then owns the column top exactly
 		 * like the graph view's — no stacked bars. */
-		<div className="relative flex h-dvh">
+		<div className="relative flex h-dvh min-w-0 overflow-x-clip">
 			{/* Window-drag strip — deliberately FIRST in the DOM (the mask
 			    law: no-drag subtraction resolves by DOM order, so every
 			    carved control later in the tree subtracts correctly). */}
@@ -174,10 +188,11 @@ export function DraftShell({
 					{/* The pointer-events pattern (953b22b): the sticky wrapper is
 					    pointer-events-none so nothing here blocks the empty-state
 					    area; the blob and the stats row re-enable it themselves. */}
-					<div className="pointer-events-none sticky bottom-0 mt-auto w-full">
+					<div className="pointer-events-none sticky bottom-0 mt-auto w-full min-w-0">
 						<Conversation className="h-full min-w-0 flex-1" initial="instant">
 							<ConversationContent className="min-h-full gap-0 p-0">
 								<ConversationEmptyState
+									className="px-4 py-8 sm:p-8"
 									title={mode === "practice" ? "New practice session" : "New session"}
 									description={
 										mode === "practice"
@@ -192,14 +207,27 @@ export function DraftShell({
 							<div className={DOCK}>
 								<ComposerActions
 									picker={(picks.length > 0 || mode === "practice") && (
-										<NodePickerControl count={picks.length} onOpen={onOpenPicker} onClear={onClearPicks} />
+										<NodePickerControl count={picks.length} disabled={busy} onOpen={onOpenPicker} onClear={onClearPicks} />
 									)}
 									setup={setupCta}
 								/>
-								{startError && <p role="alert" className="pointer-events-auto mb-2 text-sm text-destructive">{OPENING_PROMPT_FAILURE}</p>}
-								<div data-attachment-composer="" className="pointer-events-auto overflow-hidden rounded-2xl border bg-card shadow-lg">
+								{pickerError && (
+									<p role="alert" data-testid="draft-picker-error" className="pointer-events-auto mb-2 break-words text-xs text-destructive">
+										{pickerError}
+									</p>
+								)}
+								{startError && (
+									<p role="alert" data-testid="draft-start-error" className="pointer-events-auto mb-2 break-words text-sm text-destructive">
+										{OPENING_PROMPT_FAILURE}
+									</p>
+								)}
+								<div
+									data-attachment-composer=""
+									aria-busy={busy || undefined}
+									className="pointer-events-auto overflow-hidden rounded-2xl border bg-card shadow-lg"
+								>
 									<Composer
-										busy={busy}
+										busy={false}
 										value={text}
 										onChange={onChange}
 										onSend={handleSend}
@@ -254,6 +282,11 @@ export function NewSession({ initialConfigured, mode = "teach" }: { initialConfi
 	const [busy, setBusy] = useState(false);
 	const startingRef = useRef(false);
 	const starterRef = useRef(new SessionStarter());
+	const mountedRef = useRef(true);
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => { mountedRef.current = false; };
+	}, []);
 	const [startError, setStartError] = useState(false);
 	// THE PICK BAR (owner round 10): the draft's lifted pick set + the
 	// snapshot the standalone chain-table picker reads. Lazy — the graph
@@ -265,20 +298,36 @@ export function NewSession({ initialConfigured, mode = "teach" }: { initialConfi
 		setPicks(next);
 	};
 	const [pickerOpen, setPickerOpen] = useState(false);
+	const [pickerError, setPickerError] = useState("");
+	const pickerLoadingRef = useRef(false);
 	const [snapshot, setSnapshot] = useState<GraphSnapshot | null>(null);
 	const openPicker = () => {
 		if (snapshot) {
+			setPickerError("");
 			setPickerOpen(true);
 			return;
 		}
+		if (pickerLoadingRef.current) return;
+		pickerLoadingRef.current = true;
+		setPickerError("");
 		void fetch("/api/graph")
-			.then((r) => r.json() as Promise<GraphSnapshot>)
+			.then(async (r) => {
+				if (!r.ok) throw new Error(`Failed to load graph (${r.status})`);
+				const snap = (await r.json()) as GraphSnapshot;
+				if (!snap || !Array.isArray(snap.propositions)) throw new Error("Invalid graph snapshot");
+				return snap;
+			})
 			.then((snap) => {
+				if (!mountedRef.current) return;
 				setSnapshot(snap);
 				setPickerOpen(true);
 			})
 			.catch(() => {
-				/* an unreachable graph leaves the draft usable — pickless */
+				if (!mountedRef.current) return;
+				setPickerError("Couldn’t load nodes from your knowledge graph. Try again.");
+			})
+			.finally(() => {
+				pickerLoadingRef.current = false;
 			});
 	};
 
@@ -315,13 +364,15 @@ export function NewSession({ initialConfigured, mode = "teach" }: { initialConfi
 		startingRef.current = true;
 		setBusy(true);
 		setStartError(false);
+		setPickerError("");
 		void startDraftSession(draft, fetch, mode === "practice" ? "practice" : undefined, mode === "practice" ? picksRef.current : undefined,
 			starterRef.current, JSON.stringify(catalog?.slots.strong))
 			.then((target) => {
 				if (target) router.push(target);
-				else { startingRef.current = false; setBusy(false); }
+				else if (mountedRef.current) { startingRef.current = false; setBusy(false); }
 			})
 			.catch(() => {
+				if (!mountedRef.current) return;
 				startingRef.current = false;
 				setBusy(false);
 				setStartError(true);
@@ -333,6 +384,7 @@ export function NewSession({ initialConfigured, mode = "teach" }: { initialConfi
 			<DraftShell
 				busy={busy}
 				startError={startError}
+				pickerError={pickerError}
 				text={text}
 				onChange={applyText}
 				onSend={send}

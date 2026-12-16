@@ -10,7 +10,7 @@ export function ComposerActions({ picker, setup }: { picker?: ReactNode; setup?:
 	return (
 		<div
 			data-testid="composer-actions"
-			className={`pointer-events-auto mb-2 flex flex-wrap items-center gap-2 ${picker ? "justify-start" : "justify-center"}`}
+			className={`pointer-events-auto mb-2 flex min-w-0 max-w-full flex-wrap items-center gap-2 ${picker ? "justify-start" : "justify-center"}`}
 		>
 			{picker}
 			{setup}
@@ -28,7 +28,7 @@ export function NodePickerControl({ count, onOpen, onClear, disabled, triggerRef
 	triggerRef?: Ref<HTMLButtonElement>;
 }) {
 	return (
-		<div className="flex items-center gap-1.5">
+		<div className="flex min-w-0 max-w-full items-center gap-1.5">
 			<button
 				type="button"
 				data-testid="practice-props-chip"
@@ -36,22 +36,23 @@ export function NodePickerControl({ count, onOpen, onClear, disabled, triggerRef
 				disabled={disabled}
 				onClick={onOpen}
 				className={
-					"flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1.5 font-ui text-xs transition-colors " +
+					"flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full border px-3 py-1.5 font-ui text-xs transition-colors focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40 " +
 					(count > 0
 						? "border-border bg-card text-foreground hover:bg-accent"
 						: "border-dashed border-border/80 bg-transparent text-muted-foreground hover:bg-accent hover:text-foreground")
 				}
 			>
-				<DumbbellIcon aria-hidden="true" className="size-3.5 text-muted-foreground" />
+				<DumbbellIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
 				{count > 0 ? `${count} ${count === 1 ? "node" : "nodes"} selected` : "Pick nodes"}
 			</button>
 			{count > 0 && (
 				<button
 					type="button"
 					data-testid="practice-props-clear"
+					aria-label="Clear selected nodes"
 					disabled={disabled}
 					onClick={onClear}
-					className="cursor-pointer rounded-full px-2 py-1 font-ui text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+					className="shrink-0 cursor-pointer rounded-full px-2 py-1 font-ui text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40"
 				>
 					Clear
 				</button>
