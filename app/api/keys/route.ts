@@ -24,10 +24,13 @@ export const dynamic = "force-dynamic";
 
 async function GETHandler(_request?: Request) {
 	// Hosted learners must not see the operator's key inventory. Return the
-	// empty SHAPE so the settings UI still renders normally; an empty list is
-	// indistinguishable from "no keys configured" to a non-operator.
+	// empty SHAPE plus managedByOperator so the settings UI explains that keys
+	// are managed by the operator instead of exposing writable controls.
 	if (hostedMode() && !isOperatorRequest(_request)) {
-		return Response.json({ keys: [], providers: [] }, { headers: { "Cache-Control": "no-store" } });
+		return Response.json(
+			{ keys: [], providers: [], managedByOperator: true },
+			{ headers: { "Cache-Control": "no-store" } },
+		);
 	}
 	return Response.json({ keys: keyStatuses(), providers: providerKeyList() });
 }

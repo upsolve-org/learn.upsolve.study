@@ -193,6 +193,35 @@ describe("admin stats aggregation", () => {
 		assert.equal(stats.users[0]?.lastActiveAt, "2026-11-26T08:00:00.000Z");
 	});
 
+	it("represents admitted-never-signed-in addresses as invited rows with null userId and zero activity", () => {
+		const stats = buildAdminStats(
+			{
+				users: [{ id: "u-alice", email: "alice@example.com" }],
+				admittedEmails: ["ALICE@example.com", "Invited@Example.com", "invited@example.com"],
+				chats: [],
+				jobs: [],
+			},
+			"all",
+			NOW,
+		);
+
+		assert.equal(stats.totals.users, 2);
+		assert.equal(stats.totals.activeUsers, 0);
+		assert.deepEqual(
+			stats.users.map((row) => ({
+				userId: row.userId,
+				email: row.email,
+				sessions: row.sessions,
+				total: row.tokens.total,
+				lastActiveAt: row.lastActiveAt,
+			})),
+			[
+				{ userId: "u-alice", email: "alice@example.com", sessions: 0, total: 0, lastActiveAt: null },
+				{ userId: null, email: "invited@example.com", sessions: 0, total: 0, lastActiveAt: null },
+			],
+		);
+	});
+
 	it("formats compact token numbers cleanly", () => {
 		assert.equal(formatCompactNumber(0), "0");
 		assert.equal(formatCompactNumber(850), "850");

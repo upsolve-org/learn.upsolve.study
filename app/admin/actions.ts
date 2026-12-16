@@ -48,8 +48,9 @@ export async function reprovisionAction(formData: FormData): Promise<void> {
 	if (!(await requireOperator())) return;
 	const email = formData.get("email");
 	if (typeof email !== "string") return;
-	await provisionAccount(email);
+	const result = await provisionAccount(email);
 	revalidatePath("/admin");
+	if (!result.ok) redirect("/admin?tab=requests&error=provisioning");
 }
 
 /** Drop a stored password once it has been handed over. */

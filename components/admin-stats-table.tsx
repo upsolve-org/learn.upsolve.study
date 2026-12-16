@@ -46,6 +46,18 @@ function formatLastActive(iso: string | null): string {
 	return `${iso.slice(0, 16).replace("T", " ")} UTC`;
 }
 
+function hasZeroActivity(row: AdminUserStatsRow): boolean {
+	return (
+		row.sessions === 0 &&
+		row.tokens.total === 0 &&
+		row.tokens.input === 0 &&
+		row.tokens.output === 0 &&
+		row.tokens.cacheRead === 0 &&
+		row.tokens.cacheWrite === 0 &&
+		row.tokens.reasoning === 0
+	);
+}
+
 export function AdminStatsTable({ users }: { users: AdminUserStatsRow[] }) {
 	const [sortKey, setSortKey] = useState<SortKey>("total");
 	const [sortDir, setSortDir] = useState<SortDir>("desc");
@@ -107,40 +119,72 @@ export function AdminStatsTable({ users }: { users: AdminUserStatsRow[] }) {
 					</tr>
 				</thead>
 				<tbody className="divide-y divide-border">
-					{sorted.map((row) => (
-						<tr key={row.userId ?? row.email} className="hover:bg-card/40 transition-colors">
-							<td className="px-2.5 py-2 max-w-[220px] truncate" title={row.email}>
-								<span>{row.email}</span>
-							</td>
-							<td className="px-2.5 py-2 text-right font-mono tabular-nums" title={row.sessions.toLocaleString("en-US")}>
-								{row.sessions.toLocaleString("en-US")}
-							</td>
-							<td
-								className="px-2.5 py-2 text-right font-mono font-medium tabular-nums"
-								title={row.tokens.total.toLocaleString("en-US")}
-							>
-								{formatCompactNumber(row.tokens.total)}
-							</td>
-							<td className="px-2.5 py-2 text-right font-mono tabular-nums text-muted-foreground" title={row.tokens.input.toLocaleString("en-US")}>
-								{formatCompactNumber(row.tokens.input)}
-							</td>
-							<td className="px-2.5 py-2 text-right font-mono tabular-nums text-muted-foreground" title={row.tokens.output.toLocaleString("en-US")}>
-								{formatCompactNumber(row.tokens.output)}
-							</td>
-							<td className="px-2.5 py-2 text-right font-mono tabular-nums text-muted-foreground" title={row.tokens.cacheRead.toLocaleString("en-US")}>
-								{formatCompactNumber(row.tokens.cacheRead)}
-							</td>
-							<td className="px-2.5 py-2 text-right font-mono tabular-nums text-muted-foreground" title={row.tokens.cacheWrite.toLocaleString("en-US")}>
-								{formatCompactNumber(row.tokens.cacheWrite)}
-							</td>
-							<td className="px-2.5 py-2 text-right font-mono tabular-nums text-muted-foreground" title={row.tokens.reasoning.toLocaleString("en-US")}>
-								{formatCompactNumber(row.tokens.reasoning)}
-							</td>
-							<td className="px-2.5 py-2 text-right font-mono text-xs tabular-nums whitespace-nowrap text-muted-foreground">
-								{formatLastActive(row.lastActiveAt)}
-							</td>
-						</tr>
-					))}
+					{sorted.map((row) => {
+						const invited = row.userId === null;
+						const showDashes = invited && hasZeroActivity(row);
+						return (
+							<tr key={row.userId ?? row.email} className="hover:bg-card/40 transition-colors">
+								<td className="px-2.5 py-2 max-w-[220px]" title={row.email}>
+									<div className="flex items-center gap-1.5 min-w-0">
+										<span className="truncate">{row.email}</span>
+										{invited ? (
+											<span
+												data-testid="admin-user-invited-badge"
+												className="shrink-0 rounded-full border border-border bg-muted/50 px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+											>
+												invited
+											</span>
+										) : null}
+									</div>
+								</td>
+								<td
+									className={`px-2.5 py-2 text-right font-mono tabular-nums ${showDashes ? "text-muted-foreground" : ""}`}
+									title={showDashes ? "Not signed in yet" : row.sessions.toLocaleString("en-US")}
+								>
+									{showDashes ? "—" : row.sessions.toLocaleString("en-US")}
+								</td>
+								<td
+									className={`px-2.5 py-2 text-right font-mono tabular-nums ${showDashes ? "text-muted-foreground" : "font-medium"}`}
+									title={showDashes ? "Not signed in yet" : row.tokens.total.toLocaleString("en-US")}
+								>
+									{showDashes ? "—" : formatCompactNumber(row.tokens.total)}
+								</td>
+								<td
+									className="px-2.5 py-2 text-right font-mono tabular-nums text-muted-foreground"
+									title={showDashes ? "Not signed in yet" : row.tokens.input.toLocaleString("en-US")}
+								>
+									{showDashes ? "—" : formatCompactNumber(row.tokens.input)}
+								</td>
+								<td
+									className="px-2.5 py-2 text-right font-mono tabular-nums text-muted-foreground"
+									title={showDashes ? "Not signed in yet" : row.tokens.output.toLocaleString("en-US")}
+								>
+									{showDashes ? "—" : formatCompactNumber(row.tokens.output)}
+								</td>
+								<td
+									className="px-2.5 py-2 text-right font-mono tabular-nums text-muted-foreground"
+									title={showDashes ? "Not signed in yet" : row.tokens.cacheRead.toLocaleString("en-US")}
+								>
+									{showDashes ? "—" : formatCompactNumber(row.tokens.cacheRead)}
+								</td>
+								<td
+									className="px-2.5 py-2 text-right font-mono tabular-nums text-muted-foreground"
+									title={showDashes ? "Not signed in yet" : row.tokens.cacheWrite.toLocaleString("en-US")}
+								>
+									{showDashes ? "—" : formatCompactNumber(row.tokens.cacheWrite)}
+								</td>
+								<td
+									className="px-2.5 py-2 text-right font-mono tabular-nums text-muted-foreground"
+									title={showDashes ? "Not signed in yet" : row.tokens.reasoning.toLocaleString("en-US")}
+								>
+									{showDashes ? "—" : formatCompactNumber(row.tokens.reasoning)}
+								</td>
+								<td className="px-2.5 py-2 text-right font-mono text-xs tabular-nums whitespace-nowrap text-muted-foreground">
+									{formatLastActive(row.lastActiveAt)}
+								</td>
+							</tr>
+						);
+					})}
 				</tbody>
 			</table>
 		</div>

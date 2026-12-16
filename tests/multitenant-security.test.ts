@@ -248,7 +248,7 @@ describe("GET /api/keys", () => {
 		const learner = await GET(request());
 		assert.equal(learner.status, 200);
 		assert.equal(learner.headers.get("Cache-Control"), "no-store");
-		assert.deepEqual(await learner.json(), { keys: [], providers: [] });
+		assert.deepEqual(await learner.json(), { keys: [], providers: [], managedByOperator: true });
 
 		const operator = await GET(operatorRequest(A));
 		assert.equal(operator.status, 200);
