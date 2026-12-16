@@ -122,6 +122,7 @@ export function AttachFilesButton({ editorRef }: { editorRef: React.RefObject<HT
 	const buttonRef = useRef<HTMLButtonElement>(null);
 	const popupRef = useRef<HTMLDivElement>(null);
 	const choosingFolder = useRef(false);
+	const uploadingRef = useRef(false);
 	const [open, setOpen] = useState(false);
 	const [notice, setNotice] = useState("");
 	const [uploading, setUploading] = useState(false);
@@ -176,12 +177,13 @@ export function AttachFilesButton({ editorRef }: { editorRef: React.RefObject<HT
 		finally { choosingFolder.current = false; }
 	};
 	const uploadWebFiles = async (files: File[]) => {
-		if (files.length === 0 || uploading) return;
+		if (files.length === 0 || uploadingRef.current) return;
 		const validationError = validateWebAttachments(files);
 		if (validationError) {
 			setNotice(validationError);
 			return;
 		}
+		uploadingRef.current = true;
 		setUploading(true);
 		setNotice("");
 		try {
@@ -189,8 +191,12 @@ export function AttachFilesButton({ editorRef }: { editorRef: React.RefObject<HT
 			for (const file of files) form.append("files", file, file.name);
 			const response = await fetch("/api/attachments", { method: "POST", body: form });
 			const payload = (await response.json().catch(() => ({}))) as UploadedAttachmentResponse;
-			if (!response.ok || !Array.isArray(payload.attachments)) {
-				setNotice(payload.error || "Could not upload file. Try again.");
+			if (!response.ok || !Array.isArray(payload.attachments) || payload.attachments.length === 0) {
+				const fallback =
+					response.status === 413
+						? "Selected files exceed the 25 MB total upload limit."
+						: "Could not upload file. Try again.";
+				setNotice(payload.error || fallback);
 				return;
 			}
 			const editor = editorRef.current;
@@ -204,15 +210,33 @@ export function AttachFilesButton({ editorRef }: { editorRef: React.RefObject<HT
 			}
 			const chipPaths: string[] = [];
 			const inlineBlocks: string[] = [];
+			let skipped = 0;
 			for (const item of payload.attachments) {
 				if (item.inlineText !== undefined) {
 					inlineBlocks.push(`\n[${item.filename}]\n${item.inlineText}\n`);
-				} else if (item.virtualPath && !existingPaths.has(item.virtualPath)) {
-					existingPaths.add(item.virtualPath);
-					chipPaths.push(item.virtualPath);
+				} else if (item.virtualPath) {
+					let valid = false;
+					try {
+						quoteFilePath(item.virtualPath);
+						valid = true;
+					} catch {
+						valid = false;
+					}
+					if (!valid) {
+						skipped++;
+					} else if (!existingPaths.has(item.virtualPath)) {
+						existingPaths.add(item.virtualPath);
+						chipPaths.push(item.virtualPath);
+					}
+				} else {
+					skipped++;
 				}
 			}
-			if (editor?.isConnected) {
+			if (chipPaths.length > 0 || inlineBlocks.length > 0) {
+				if (!editor?.isConnected) {
+					setNotice("File uploaded, but the message input is not available. Please attach it again.");
+					return;
+				}
 				if (chipPaths.length > 0) {
 					editor.dispatchEvent(new CustomEvent(INSERT_FILE_PATHS_EVENT, { detail: chipPaths }));
 				}
@@ -220,9 +244,17 @@ export function AttachFilesButton({ editorRef }: { editorRef: React.RefObject<HT
 					editor.dispatchEvent(new CustomEvent(INSERT_TEXT_EVENT, { detail: inlineBlocks.join("") }));
 				}
 			}
+			if (skipped > 0) {
+				setNotice(
+					chipPaths.length > 0 || inlineBlocks.length > 0
+						? "Some uploaded files could not be attached to the draft."
+						: "Could not attach uploaded file. Try again.",
+				);
+			}
 		} catch {
 			setNotice("Could not upload file. Check your connection and try again.");
 		} finally {
+			uploadingRef.current = false;
 			setUploading(false);
 		}
 	};
@@ -254,20 +286,21 @@ export function AttachFilesButton({ editorRef }: { editorRef: React.RefObject<HT
 				<button
 					ref={buttonRef}
 					type="button"
-					aria-label="Attach files"
+					aria-label={uploading ? "Uploading files…" : "Attach files"}
 					aria-disabled={uploading}
+					aria-busy={uploading || undefined}
 					aria-haspopup={desktop ? "menu" : undefined}
 					aria-expanded={desktop ? open : undefined}
 					data-testid="attach-files"
 					onClick={() => {
-						if (uploading) return;
+						if (uploadingRef.current) return;
 						setNotice("");
 						if (desktop) setOpen(!open);
 						else pickerRef.current?.click();
 					}}
 					className="flex size-10 shrink-0 items-center justify-center rounded-none text-muted-foreground transition-colors hover:bg-accent hover:text-foreground aria-disabled:cursor-default aria-disabled:opacity-40 aria-disabled:hover:bg-transparent aria-disabled:hover:text-muted-foreground"
 				>
-					{uploading ? <Loader2Icon className="size-4 animate-spin" /> : <PaperclipIcon className="size-4" />}
+					{uploading ? <Loader2Icon className="size-4 animate-spin" aria-hidden="true" /> : <PaperclipIcon className="size-4" aria-hidden="true" />}
 				</button>
 			</Hint>
 			{(open || notice) && <AttachmentPopup anchorRef={buttonRef} rootRef={popupRef} open={open} close={() => setOpen(false)}><div ref={popupRef} role={open ? "menu" : "status"}
