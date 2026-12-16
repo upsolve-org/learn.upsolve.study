@@ -12,12 +12,12 @@ const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 const SENSITIVE_ENV_KEY = /^(?:LH_|DATABASE_URL$|DIRECT_URL$|REDIS_URL$|POSTGRES_URL$|PGPASSWORD$|SMTP_PASS(?:WORD)?$|AWS_SECRET_ACCESS_KEY$|AWS_SESSION_TOKEN$)|(?:_SECRET|_TOKEN|_PASSWORD|_PASS|_API_KEY|_PRIVATE_KEY)$/i;
 
 function childEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {};
+  const env: Record<string, string | undefined> = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined || SENSITIVE_ENV_KEY.test(key)) continue;
     env[key] = value;
   }
-  return env;
+  return env as NodeJS.ProcessEnv;
 }
 
 async function refuseSymlink(target: string): Promise<void> {
