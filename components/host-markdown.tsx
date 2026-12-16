@@ -3,23 +3,26 @@
 import { useEffect, useRef, useState, type ComponentProps } from "react";
 import type { ExtraProps } from "streamdown";
 import { ToolContentResponse } from "@/components/ai-elements/message";
-import { MarkdownDisplayOnlyContext, mdComponents } from "@/components/md-blocks";
+import { MarkdownDisplayOnlyContext, mdComponents, sanitizeMarkdownImageUrl } from "@/components/md-blocks";
 import { cn } from "@/lib/utils";
 
 /** Streamdown's default image adds a download button independently of its
  * controls setting. Keep its image styling and passive error fallback here,
- * without changing the image component used by ordinary transcripts. */
-function StaticMarkdownImage({ className, src, alt, node: _node, onLoad, onError, ...props }: ComponentProps<"img"> & ExtraProps) {
+ * without changing the image component used by ordinary transcripts, while
+ * enforcing defense-in-depth URL sanitization on `src`. */
+export function StaticMarkdownImage({ className, src, alt, node: _node, onLoad, onError, ...props }: ComponentProps<"img"> & ExtraProps) {
+	const safeSrc = sanitizeMarkdownImageUrl(src);
 	const image = useRef<HTMLImageElement>(null);
 	const [failed, setFailed] = useState(false);
 	useEffect(() => {
+		setFailed(false);
 		if (image.current?.complete) setFailed(image.current.naturalWidth === 0);
-	}, []);
+	}, [safeSrc]);
 	const fallback = failed && props.width == null && props.height == null;
-	if (!src) return null;
+	if (!safeSrc) return null;
 	return (
-		<div className="group relative my-4 inline-block" data-streamdown="image-wrapper">
-			{/* The Markdown pipeline owns URL sanitization, just as in chat. */}
+		<div className="group relative my-4 inline-block max-w-full" data-streamdown="image-wrapper">
+			{/* The Markdown pipeline owns URL sanitization, and safeSrc adds defense-in-depth. */}
 			{/* eslint-disable-next-line @next/next/no-img-element */}
 			<img
 				alt={alt}
@@ -28,7 +31,7 @@ function StaticMarkdownImage({ className, src, alt, node: _node, onLoad, onError
 				onError={event => { setFailed(true); onError?.(event); }}
 				onLoad={event => { setFailed(false); onLoad?.(event); }}
 				ref={image}
-				src={src}
+				src={safeSrc}
 				{...props}
 			/>
 			{fallback && <span className="text-muted-foreground text-xs italic" data-streamdown="image-fallback">Image not available</span>}
@@ -52,7 +55,15 @@ const linkSafety = { enabled: false };
 export function HostMarkdown({ text }: { text: string }) {
 	return (
 		<MarkdownDisplayOnlyContext.Provider value={true}>
-			<ToolContentResponse key={text} mode="static" isAnimating={false} controls={false} components={getComponents()} linkSafety={linkSafety}>
+			<ToolContentResponse
+				key={text}
+				mode="static"
+				isAnimating={false}
+				controls={false}
+				components={getComponents()}
+				linkSafety={linkSafety}
+				className="min-w-0 max-w-full [overflow-wrap:anywhere]"
+			>
 				{text}
 			</ToolContentResponse>
 		</MarkdownDisplayOnlyContext.Provider>

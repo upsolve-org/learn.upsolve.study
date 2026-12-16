@@ -18,8 +18,9 @@ export const MermaidError = ({
 	displayOnly = false,
 }: MermaidErrorComponentProps & { className?: string; displayOnly?: boolean }) => (
 	<div
+		role="alert"
 		className={cn(
-			"my-4 rounded-xl border border-destructive/40 bg-destructive/5 p-4",
+			"my-4 min-w-0 max-w-full rounded-xl border border-destructive/40 bg-destructive/5 p-4",
 			className,
 		)}
 		data-streamdown="mermaid-error"
@@ -27,18 +28,18 @@ export const MermaidError = ({
 		<p className="text-sm font-medium text-destructive">
 			Diagram failed to render
 		</p>
-		<p className="mt-1 font-mono text-xs break-words text-muted-foreground">
+		<p className="mt-1 font-mono text-xs break-words [overflow-wrap:anywhere] text-muted-foreground">
 			{error}
 		</p>
 		{displayOnly ? (
-			<pre className="mt-3 overflow-x-auto rounded-lg bg-muted p-3 font-mono text-xs text-foreground">
+			<pre className="mt-3 max-h-64 max-w-full overflow-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-lg bg-muted p-3 font-mono text-xs text-foreground">
 				{chart}
 			</pre>
-		) : <details className="mt-3">
+		) : <details className="mt-3 min-w-0 max-w-full">
 			<summary className="cursor-pointer text-xs text-muted-foreground">
 				Show diagram source
 			</summary>
-			<pre className="mt-2 overflow-x-auto rounded-lg bg-muted p-3 font-mono text-xs text-foreground">
+			<pre className="mt-2 max-h-64 max-w-full overflow-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-lg bg-muted p-3 font-mono text-xs text-foreground">
 				{chart}
 			</pre>
 		</details>}

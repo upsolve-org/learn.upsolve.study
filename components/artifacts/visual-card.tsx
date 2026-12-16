@@ -8,7 +8,7 @@ import { Toggle } from "@/components/settings/controls";
 import { useSessionMermaid } from "@/components/session-overlay";
 import { downloadFile } from "@/components/artifacts/download";
 import { DispatchCard } from "@/components/artifacts/dispatch-card";
-import { SvgImage } from "@/components/artifacts/svg-image";
+import { sanitizeSvg, SvgImage } from "@/components/artifacts/svg-image";
 import { embedLearnerImage, type ArtifactPartProps, type VisualResult } from "@/src/core";
 import { useImageSnapshot } from "./use-image-snapshot";
 
@@ -27,13 +27,27 @@ import { useImageSnapshot } from "./use-image-snapshot";
  *  2026-10-07). %, em, "auto", or a missing attribute → null (the caller
  *  falls back to full-width). Pure. */
 export function svgNaturalWidth(svg: string): number | null {
-	const m = /<svg\b[^>]*?\bwidth\s*=\s*["']([^"']+)["'][^>]*>/i.exec(svg);
-	if (!m) return null;
-	const value = m[1]!.trim();
-	const px = /^(\d+(?:\.\d+)?)(?:px)?$/i.exec(value);
-	if (!px) return null;
-	const n = Number.parseFloat(px[1]!);
-	return Number.isFinite(n) && n > 0 ? n : null;
+	const tokenRe = /<!--[\s\S]*?(?:-->|$)|<!\[CDATA\[[\s\S]*?(?:\]\]>|$)|<\?[\s\S]*?(?:\?>|$)|<svg(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/gi;
+	let rootTag: string | null = null;
+	let token: RegExpExecArray | null;
+	while ((token = tokenRe.exec(svg)) !== null) {
+		if (/^<svg(?=[\s/>])/i.test(token[0]!)) {
+			rootTag = token[0]!;
+			break;
+		}
+	}
+	if (!rootTag) return null;
+	const attrRe = /\s([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
+	let attr: RegExpExecArray | null;
+	while ((attr = attrRe.exec(rootTag)) !== null) {
+		if (attr[1]!.toLowerCase() !== "width") continue;
+		const value = (attr[2] ?? attr[3] ?? attr[4] ?? "").trim();
+		const px = /^(\d+(?:\.\d+)?)(?:px)?$/i.exec(value);
+		if (!px) return null;
+		const n = Number.parseFloat(px[1]!);
+		return Number.isFinite(n) && n > 0 ? n : null;
+	}
+	return null;
 }
 
 export function VisualCard({ part }: ArtifactPartProps) {
@@ -65,7 +79,7 @@ export function VisualOutputCard({
 	const toggleInverted = (next: boolean) => {
 		setInverted(next);
 		if (!actions?.chatId || !messageId) return;
-		void fetch(`/api/chats/${actions.chatId}/artifact-ui`, {
+		void fetch(`/api/chats/${encodeURIComponent(actions.chatId)}/artifact-ui`, {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({ input: { messageId, inverted: next } }),
@@ -74,7 +88,7 @@ export function VisualOutputCard({
 	const natural = result && typeof result.svg === "string" ? svgNaturalWidth(result.svg) : null;
 	if (!result || typeof result.svg !== "string") {
 		return (
-			<div className="rounded-xl border bg-card p-4 text-sm text-muted-foreground">
+			<div role="status" className="min-w-0 max-w-full rounded-xl border bg-card p-4 text-sm text-muted-foreground">
 				Figure completed, but the result could not be displayed.
 			</div>
 		);
@@ -86,16 +100,16 @@ export function VisualOutputCard({
 	const shownInverted = invertible && inverted;
 	if (failed) {
 		return (
-			<div className="rounded-xl border bg-card p-4 text-card-foreground" data-testid="visual-card-failed">
+			<div role="alert" className="min-w-0 max-w-full rounded-xl border bg-card p-4 text-card-foreground" data-testid="visual-card-failed">
 				<div className="flex items-center gap-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">
 					Figure
 					<span className="rounded bg-error/15 px-1.5 py-0.5 text-error">failed</span>
 				</div>
-				<p className="mt-2 text-sm text-muted-foreground">{result.notes ?? "The figure could not be drawn."}</p>
+				<p className="mt-2 break-words [overflow-wrap:anywhere] text-sm text-muted-foreground">{result.notes ?? "The figure could not be drawn."}</p>
 			</div>
 		);
 	}
-	if (result.image && !snapshot.image) return <div className="my-4 text-sm text-muted-foreground" role="status">{snapshot.failed ? "Image snapshot could not be loaded." : "Loading image…"}</div>;
+	if (result.image && !snapshot.image) return <div className="my-4 min-w-0 max-w-full text-sm text-muted-foreground" role={snapshot.failed ? "alert" : "status"}>{snapshot.failed ? "Image snapshot could not be loaded." : "Loading image…"}</div>;
 	return (
 		/* NO CARD CHROME (owner round, 2026-10-07): the figure is document
 		   material — no border, no padding box. Image first, then the CAPTION
@@ -105,8 +119,8 @@ export function VisualOutputCard({
 		<div
 			className={
 				!invertible || natural !== null
-					? "my-4 mx-auto w-fit max-w-full"
-					: "my-4 w-full"
+					? "my-4 mx-auto min-w-0 w-fit max-w-full"
+					: "my-4 min-w-0 w-full max-w-full"
 			}
 			data-testid="visual-card"
 		>
@@ -138,7 +152,7 @@ export function VisualOutputCard({
 			<div className={
 				!invertible
 					? "mt-2 flex w-0 min-w-full flex-wrap items-center justify-between gap-2"
-					: "mt-2 flex items-center justify-between gap-2"
+					: "mt-2 flex min-w-0 flex-wrap items-center justify-between gap-2"
 			}>
 				<div className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Figure</div>
 				<div className={!invertible ? "ml-auto flex items-center gap-1.5" : "flex items-center gap-1.5"}>
@@ -157,7 +171,7 @@ export function VisualOutputCard({
 						type="button"
 						aria-label="Download figure as SVG"
 						title="Download as SVG"
-						onClick={() => downloadFile("figure.svg", svg, "image/svg+xml")}
+						onClick={() => downloadFile("figure.svg", sanitizeSvg(svg), "image/svg+xml")}
 						data-testid="visual-download"
 						className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
 					>

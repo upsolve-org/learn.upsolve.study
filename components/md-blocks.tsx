@@ -27,12 +27,13 @@
  * EXPAND icon (opens the session overlay) when a chat page is mounted.
  */
 
-import { cloneElement, createContext, isValidElement, useContext, useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
-import { CheckIcon, CopyIcon, MaximizeIcon } from "lucide-react";
+import { cloneElement, createContext, isValidElement, useCallback, useContext, useEffect, useRef, useState, type ComponentProps, type MouseEvent, type ReactNode } from "react";
+import { CheckIcon, CopyIcon, ExternalLinkIcon, MaximizeIcon, XIcon } from "lucide-react";
 import { parseSkillMap, SkillMap } from "./skill-map";
 import { cn } from "@/lib/utils";
 import {
 	CodeBlock,
+	StreamdownContext,
 	extractTableDataFromElement,
 	tableDataToMarkdown,
 	useIsCodeFenceIncomplete,
@@ -49,6 +50,256 @@ import { BUILTIN_MERMAID_LANGUAGE, PluginCodeBlock } from "@/components/plugin-r
 /** Local rendering profile for host-mounted, display-only Markdown. Ordinary
  * transcript rendering (including SSR/static Streamdown) stays interactive. */
 export const MarkdownDisplayOnlyContext = createContext(false);
+
+// ─── URL sanitization + safe links ───────────────────────────────────────────
+
+function hasAsciiControlChar(value: string): boolean {
+	for (let i = 0; i < value.length; i++) {
+		const code = value.charCodeAt(i);
+		if (code <= 0x1f || code === 0x7f) return true;
+	}
+	return false;
+}
+
+/** Validate a Markdown link URL against dangerous schemes (`javascript:`,
+ *  `vbscript:`, `data:`, `file:`, `blob:`, protocol-relative `//`, and
+ *  control-char/whitespace-obfuscated schemes) while preserving safe `http:`,
+ *  `https:`, `mailto:`, `#fragment`, and safe relative paths. Pure. */
+export function sanitizeMarkdownUrl(
+	raw: unknown,
+	options: { allowMailto?: boolean; allowHash?: boolean } = {},
+): string | null {
+	if (typeof raw !== "string") return null;
+	if (hasAsciiControlChar(raw)) return null;
+	const trimmed = raw.trim();
+	if (!trimmed) return null;
+
+	const { allowMailto = true, allowHash = true } = options;
+	if (trimmed.startsWith("#")) {
+		return allowHash ? trimmed : null;
+	}
+	// Block protocol-relative (`//host`, `/\host`, `\\host`) and backslash-led URLs.
+	if (/^[/\\]{2}/.test(trimmed) || trimmed.startsWith("\\")) return null;
+
+	const head = trimmed.split(/[/?#]/, 1)[0] ?? "";
+	const compactHead = head.replace(/\s+/g, "");
+	const colon = compactHead.indexOf(":");
+	if (colon !== -1) {
+		const scheme = compactHead.slice(0, colon).toLowerCase();
+		if (scheme === "http" || scheme === "https") {
+			try {
+				const parsed = new URL(trimmed);
+				if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+					return trimmed;
+				}
+			} catch {
+				return null;
+			}
+			return null;
+		}
+		if (allowMailto && scheme === "mailto") {
+			const recipient = trimmed.slice(trimmed.indexOf(":") + 1).trim();
+			return recipient.length > 0 ? trimmed : null;
+		}
+		return null;
+	}
+
+	return trimmed;
+}
+
+/** Validate a Markdown image `src` URL: allows `http:`, `https:`, and safe
+ *  relative paths only; blocks `javascript:`, `vbscript:`, `data:`, `mailto:`,
+ *  `#fragment`, protocol-relative `//`, and control characters. Pure. */
+export function sanitizeMarkdownImageUrl(raw: unknown): string | null {
+	return sanitizeMarkdownUrl(raw, { allowMailto: false, allowHash: false });
+}
+
+function ensureSafeRel(target: string | undefined, rel: string | undefined): string | undefined {
+	if (target !== "_blank") return rel;
+	const tokens = new Set((rel ?? "").split(/\s+/).filter(Boolean));
+	tokens.add("noopener");
+	tokens.add("noreferrer");
+	return Array.from(tokens).join(" ");
+}
+
+function LinkSafetyDialog({
+	url,
+	onClose,
+	onConfirm,
+}: {
+	url: string;
+	onClose: () => void;
+	onConfirm: () => void;
+}) {
+	const [copied, setCopied] = useState(false);
+	const timerRef = useRef<number | undefined>(undefined);
+	useEffect(() => {
+		const onKeyDown = (event: KeyboardEvent) => {
+			if (event.key === "Escape") onClose();
+		};
+		document.addEventListener("keydown", onKeyDown);
+		return () => {
+			document.removeEventListener("keydown", onKeyDown);
+			window.clearTimeout(timerRef.current);
+		};
+	}, [onClose]);
+
+	return (
+		<div
+			className="fixed inset-0 z-50 flex items-center justify-center bg-background/50 p-4 backdrop-blur-sm"
+			data-streamdown="link-safety-modal"
+			onClick={onClose}
+		>
+			<div
+				role="dialog"
+				aria-modal="true"
+				aria-label="Open external link"
+				className="relative flex w-full max-w-md min-w-0 flex-col gap-4 rounded-xl border bg-background p-6 shadow-lg"
+				onClick={(e) => e.stopPropagation()}
+			>
+				<button
+					type="button"
+					aria-label="Close"
+					title="Close"
+					onClick={onClose}
+					className="absolute top-4 right-4 rounded-md p-1 text-muted-foreground transition-all hover:bg-muted hover:text-foreground"
+				>
+					<XIcon className="size-4" />
+				</button>
+				<div className="flex flex-col gap-2 pr-6">
+					<div className="flex items-center gap-2 text-lg font-semibold">
+						<ExternalLinkIcon className="size-5 shrink-0" />
+						<span>Open external link?</span>
+					</div>
+					<p className="text-sm text-muted-foreground">You&apos;re about to visit an external website.</p>
+				</div>
+				<div className="max-h-32 overflow-y-auto break-all rounded-md bg-muted p-3 font-mono text-sm">
+					{url}
+				</div>
+				<div className="flex gap-2">
+					<button
+						type="button"
+						onClick={() => {
+							void copyText(url).then((ok) => {
+								if (!ok) return;
+								setCopied(true);
+								window.clearTimeout(timerRef.current);
+								timerRef.current = window.setTimeout(() => setCopied(false), 2000);
+							});
+						}}
+						className="flex flex-1 items-center justify-center gap-2 rounded-md border bg-background px-4 py-2 text-sm font-medium transition-all hover:bg-muted"
+					>
+						{copied ? <CheckIcon className="size-3.5" /> : <CopyIcon className="size-3.5" />}
+						<span>{copied ? "Copied" : "Copy link"}</span>
+					</button>
+					<button
+						type="button"
+						onClick={() => {
+							onConfirm();
+							onClose();
+						}}
+						className="flex flex-1 items-center justify-center gap-2 rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition-all hover:bg-primary/90"
+					>
+						<ExternalLinkIcon className="size-3.5" />
+						<span>Open link</span>
+					</button>
+				</div>
+			</div>
+		</div>
+	);
+}
+
+/** Hardened Markdown `<a>` component: blocks dangerous/obfuscated URL schemes,
+ *  guarantees `rel="noopener noreferrer"` on every `target="_blank"` link,
+ *  wraps long unbroken URLs cleanly on narrow screens, and preserves Streamdown's
+ *  link-safety confirmation flow for interactive transcripts while keeping
+ *  host/display-only links native. */
+export function MarkdownLink(props: ComponentProps<"a"> & ExtraProps) {
+	const displayOnly = useContext(MarkdownDisplayOnlyContext);
+	const { linkSafety } = useContext(StreamdownContext);
+	const { children, className, href, target, rel, node: _node, onClick, ...rest } = props;
+	const [modalOpen, setModalOpen] = useState(false);
+
+	const isIncomplete = href === "streamdown:incomplete-link";
+	const safeHref = isIncomplete ? null : sanitizeMarkdownUrl(href);
+
+	const handleConfirm = useCallback(() => {
+		if (!safeHref) return;
+		window.open(safeHref, "_blank", "noopener,noreferrer");
+	}, [safeHref]);
+
+	const handleSafetyClick = useCallback(
+		async (event: MouseEvent<HTMLButtonElement>) => {
+			if (!safeHref || !linkSafety?.enabled) return;
+			event.preventDefault();
+			if (linkSafety.onLinkCheck && (await linkSafety.onLinkCheck(safeHref))) {
+				window.open(safeHref, "_blank", "noopener,noreferrer");
+				return;
+			}
+			setModalOpen(true);
+		},
+		[linkSafety, safeHref],
+	);
+
+	if (!safeHref) {
+		return (
+			<span
+				className={cn("wrap-anywhere break-words [overflow-wrap:anywhere]", className)}
+				data-incomplete={isIncomplete || undefined}
+				data-streamdown="link"
+			>
+				{children}
+			</span>
+		);
+	}
+
+	if (!displayOnly && linkSafety?.enabled) {
+		const modalProps = {
+			url: safeHref,
+			isOpen: modalOpen,
+			onClose: () => setModalOpen(false),
+			onConfirm: handleConfirm,
+		};
+		return (
+			<>
+				<button
+					type="button"
+					className={cn(
+						"wrap-anywhere break-words [overflow-wrap:anywhere] appearance-none text-left font-medium text-primary underline",
+						className,
+					)}
+					data-incomplete={false}
+					data-streamdown="link"
+					onClick={(e) => void handleSafetyClick(e)}
+				>
+					{children}
+				</button>
+				{linkSafety.renderModal
+					? linkSafety.renderModal(modalProps)
+					: modalOpen && <LinkSafetyDialog url={safeHref} onClose={modalProps.onClose} onConfirm={handleConfirm} />}
+			</>
+		);
+	}
+
+	const isExternal = /^https?:/i.test(safeHref);
+	const resolvedTarget = target ?? (isExternal ? "_blank" : undefined);
+	const resolvedRel = ensureSafeRel(resolvedTarget, rel);
+
+	return (
+		<a
+			className={cn("wrap-anywhere break-words [overflow-wrap:anywhere] font-medium text-primary underline", className)}
+			data-incomplete={false}
+			data-streamdown="link"
+			href={safeHref}
+			rel={resolvedRel}
+			target={resolvedTarget}
+			onClick={onClick}
+			{...rest}
+		>
+			{children}
+		</a>
+	);
+}
 
 // ─── The one affordance: the hover-reveal corner copy ────────────────────────
 
@@ -172,24 +423,28 @@ function MermaidInline({ chart }: { chart: string }) {
 
 	useEffect(() => {
 		if (incomplete) return;
+		const controller = new AbortController();
 		let cancelled = false;
 		setSvg(null);
 		setError(null);
-		renderMermaid(chart, resolvedMode)
+		renderMermaid(chart, resolvedMode, controller.signal)
 			.then((s) => {
-				if (!cancelled) setSvg(s);
+				if (!cancelled && !controller.signal.aborted) setSvg(s);
 			})
 			.catch((e) => {
-				if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+				if (cancelled || controller.signal.aborted) return;
+				if (e instanceof Error && e.name === "AbortError") return;
+				setError(e instanceof Error ? e.message : String(e));
 			});
 		return () => {
 			cancelled = true;
+			controller.abort();
 		};
 	}, [chart, attempt, incomplete, resolvedMode]);
 
 	if (incomplete || (svg === null && error === null)) {
 		return (
-			<div data-testid="md-mermaid" className="my-4 flex justify-center p-4" aria-busy="true">
+			<div data-testid="md-mermaid" className="my-4 flex min-w-0 max-w-full justify-center p-4" aria-busy="true">
 				<span className="inline-block size-4 animate-spin rounded-full border border-current border-b-2 text-muted-foreground" />
 			</div>
 		);
@@ -200,11 +455,11 @@ function MermaidInline({ chart }: { chart: string }) {
 	return (
 		// data-streamdown="mermaid" keeps the house CSS hook (the svg
 		// max-width rule in globals.css) alive for this app-owned block.
-		<div data-testid="md-mermaid" data-streamdown="mermaid" className="group/md relative my-4">
+		<div data-testid="md-mermaid" data-streamdown="mermaid" className="group/md relative my-4 min-w-0 max-w-full">
 			<div
 				ref={holderRef}
-				className="mx-auto flex w-full justify-center"
-				style={capW === null ? undefined : { maxWidth: `${capW}px` }}
+				className="mx-auto flex w-full min-w-0 max-w-full justify-center overflow-x-auto"
+				style={capW === null ? undefined : { maxWidth: `min(100%, ${capW}px)` }}
 				dangerouslySetInnerHTML={{ __html: svg ?? "" }}
 			/>
 			{!displayOnly && <div className="absolute top-0 right-0 flex items-start gap-0.5">
@@ -245,12 +500,17 @@ function MermaidInline({ chart }: { chart: string }) {
 export function MarkdownCode(props: ComponentProps<"code"> & ExtraProps) {
 	const displayOnly = useContext(MarkdownDisplayOnlyContext);
 	const incomplete = useIsCodeFenceIncomplete();
-	const { children, className, node, ...rest } = props;
+	const { children, className, node, style, ...rest } = props;
 
 	// Inline code: no data-block (the pre handler stamps block fences only).
 	if (!("data-block" in props)) {
 		return (
-			<code className={cn("rounded px-1.5 py-0.5 font-mono text-sm text-(--lh-ink-code)", className)} data-streamdown="inline-code" {...rest}>
+			<code
+				className={cn("rounded px-1.5 py-0.5 font-mono text-sm text-(--lh-ink-code)", className)}
+				data-streamdown="inline-code"
+				style={{ overflowWrap: "anywhere", ...style }}
+				{...rest}
+			>
 				{children}
 			</code>
 		);
@@ -269,7 +529,7 @@ export function MarkdownCode(props: ComponentProps<"code"> & ExtraProps) {
 	const startLine = startMatch ? Number.parseInt(startMatch[1]!, 10) : undefined;
 	const lineNumbers = !/\bnoLineNumbers\b/.test(meta);
 	const fallback = (
-		<div className="group/md relative" data-testid="md-code">
+		<div className="group/md relative min-w-0 max-w-full [&>[data-streamdown='code-block']]:min-w-0" data-testid="md-code">
 			{!displayOnly && <CopyCorner className="absolute top-1.5 right-2 z-10" getText={() => source} label="Copy code" />}
 			<CodeBlock
 				code={source}
@@ -362,7 +622,7 @@ export function MarkdownBlockquote(props: ComponentProps<"blockquote"> & ExtraPr
 		return (
 			<blockquote
 				{...rest}
-				className="my-4 border-l-4 border-muted-foreground/30 pl-4 text-muted-foreground italic"
+				className="my-4 min-w-0 max-w-full break-words [overflow-wrap:anywhere] border-l-4 border-muted-foreground/30 pl-4 text-muted-foreground italic"
 				data-streamdown="blockquote"
 			>
 				{children}
@@ -373,7 +633,7 @@ export function MarkdownBlockquote(props: ComponentProps<"blockquote"> & ExtraPr
 		<div
 			data-testid="md-callout"
 			data-alert-kind={alert.kind}
-			className="my-4 w-fit max-w-full border border-line-strong px-4 py-3 [&> :first-child]:mt-0 [&> :last-child]:mb-0"
+			className="my-4 min-w-0 w-fit max-w-full break-words [overflow-wrap:anywhere] border border-line-strong px-4 py-3 [&> :first-child]:mt-0 [&> :last-child]:mb-0"
 		>
 			{alert.children}
 		</div>
@@ -392,7 +652,7 @@ export function MarkdownTable(props: ComponentProps<"table"> & ExtraProps) {
 	const { children, node: _node, ...rest } = props;
 	const ref = useRef<HTMLTableElement>(null);
 	return (
-		<div className="group/md relative my-4" data-testid="md-table">
+		<div className="group/md relative my-4 min-w-0 max-w-full" data-testid="md-table">
 			{!displayOnly && <CopyCorner
 				// Contained in the table's top-right corner (owner note, 2026-09-19:
 				// the old -top-3 lifted only half the 24px button above the 12px
@@ -447,7 +707,7 @@ export function MathDisplay(props: ComponentProps<"span"> & ExtraProps) {
 		// land on it (owner report: the math corner neither highlights on hover
 		// nor copies; everything else works). display:block gives the corner a
 		// real box; z-10 keeps it above the equation spans it overlays.
-		<span className="group/md relative block z-0" data-testid="md-math">
+		<span className="group/md relative block min-w-0 max-w-full z-0" data-testid="md-math">
 			{!displayOnly && <CopyCorner
 				className="absolute top-0 right-0 z-10"
 				label="Copy equation source"
@@ -480,6 +740,7 @@ export function MarkdownStrong(props: ComponentProps<"strong"> & ExtraProps) {
 }
 
 export const mdComponents = {
+	a: MarkdownLink,
 	code: MarkdownCode,
 	table: MarkdownTable,
 	span: MathDisplay,
