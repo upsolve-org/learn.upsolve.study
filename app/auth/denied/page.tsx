@@ -15,20 +15,25 @@ export const dynamic = "force-dynamic";
 export default async function DeniedPage() {
 	const email = await currentAccountEmail();
 	return (
-		<div className="flex min-h-dvh items-center justify-center bg-background px-6 py-12">
-			<div className="panel-enter flex w-full max-w-md flex-col gap-4 border border-border border-t-2 border-t-destructive bg-well p-8 shadow-[var(--shadow-lift)]">
+		<main className="flex min-h-dvh items-center justify-center bg-background px-4 py-8 sm:px-6 sm:py-12">
+			<div className="panel-enter flex w-full max-w-md flex-col gap-4 border border-border border-t-2 border-t-destructive bg-well p-6 shadow-[var(--shadow-lift)] sm:p-8">
 				<div className="flex items-center gap-2.5">
 					<GlyphMark kind="check" className="size-7 text-destructive" />
 					<span className="font-ui text-xs font-semibold uppercase tracking-[0.12em] text-destructive">
 						UPsolve // Access Required
 					</span>
 				</div>
-				<h1 className="font-title text-3xl uppercase tracking-tight text-foreground">Not on the list yet</h1>
-				<p className="font-prose text-sm text-muted-foreground">
+				<h1 className="font-title text-2xl uppercase tracking-tight text-foreground sm:text-3xl">
+					Not on the list yet
+				</h1>
+				<p
+					role="alert"
+					className="border-l-2 border-destructive bg-destructive/10 px-3 py-2.5 font-prose text-sm text-foreground"
+				>
 					{email ? (
 						<>
-							You are signed in as <span className="font-ui text-foreground">{email}</span>, but that address has not been
-							approved for UPsolve Learn.
+							You are signed in as <span className="break-all font-ui text-foreground">{email}</span>, but that address has not
+							been approved for UPsolve Learn.
 						</>
 					) : (
 						"That account has not been approved for UPsolve Learn."
@@ -46,6 +51,6 @@ export default async function DeniedPage() {
 					</Button>
 				</form>
 			</div>
-		</div>
+		</main>
 	);
 }

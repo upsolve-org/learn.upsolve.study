@@ -40,13 +40,16 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
 	const issuedEmails = new Set(issued.map((c) => c.email));
 
 	return (
-		<main className="mx-auto flex min-h-dvh w-full max-w-7xl flex-col gap-6 px-6 py-10">
+		<main className="mx-auto flex min-h-dvh w-full min-w-0 max-w-7xl flex-col gap-6 overflow-x-clip px-4 py-6 sm:px-6 sm:py-10">
 			<header className="flex flex-col gap-3">
-				<Link href="/" className="text-muted-foreground text-xs underline underline-offset-2">
+				<Link
+					href="/"
+					className="self-start text-muted-foreground text-xs underline underline-offset-2 transition-colors hover:text-foreground"
+				>
 					← Back to the app
 				</Link>
-				<div className="flex flex-wrap items-end justify-between gap-4">
-					<div className="flex flex-col gap-1">
+				<div className="flex flex-wrap items-start justify-between gap-4 sm:items-end">
+					<div className="flex min-w-0 flex-1 flex-col gap-1">
 						<h1 className="text-lg font-semibold tracking-tight">Admin console</h1>
 						<p className="text-muted-foreground text-sm">
 							{activeTab === "stats"
@@ -56,10 +59,14 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
 									: "Approving admits the address only — DATABASE_URL is unset, so create the account by hand."}
 						</p>
 					</div>
-					<nav aria-label="Admin sections" className="inline-flex rounded-lg border border-border bg-card p-1 text-sm">
+					<nav
+						aria-label="Admin sections"
+						className="flex w-full max-w-full flex-wrap items-center gap-1 rounded-lg border border-border bg-card p-1 text-sm sm:inline-flex sm:w-auto sm:shrink-0"
+					>
 						<Link
 							href={`/admin?tab=stats&range=${range}`}
-							className={`rounded-md px-3 py-1.5 font-medium transition-colors ${
+							aria-current={activeTab === "stats" ? "page" : undefined}
+							className={`inline-flex flex-1 items-center justify-center whitespace-nowrap rounded-md px-3 py-1.5 font-medium transition-colors sm:flex-none ${
 								activeTab === "stats"
 									? "bg-foreground text-background"
 									: "text-muted-foreground hover:text-foreground"
@@ -69,7 +76,8 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
 						</Link>
 						<Link
 							href="/admin?tab=requests"
-							className={`inline-flex items-center gap-2 rounded-md px-3 py-1.5 font-medium transition-colors ${
+							aria-current={activeTab === "requests" ? "page" : undefined}
+							className={`inline-flex flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-md px-3 py-1.5 font-medium transition-colors sm:flex-none ${
 								activeTab === "requests"
 									? "bg-foreground text-background"
 									: "text-muted-foreground hover:text-foreground"
@@ -93,14 +101,18 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
 			</header>
 
 			{activeTab === "stats" && stats ? (
-				<div className="flex flex-col gap-6">
+				<div className="flex min-w-0 flex-col gap-6">
 					<div className="flex flex-wrap items-center justify-between gap-3">
-						<div className="inline-flex items-center gap-1 rounded-lg border border-border bg-card p-1 text-xs">
+						<nav
+							aria-label="Time range"
+							className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-border bg-card p-1 text-xs"
+						>
 							{ADMIN_STATS_RANGES.map((option) => (
 								<Link
 									key={option.id}
 									href={`/admin?tab=stats&range=${option.id}`}
-									className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
+									aria-current={range === option.id ? "true" : undefined}
+									className={`whitespace-nowrap rounded-md px-2.5 py-1 font-medium transition-colors ${
 										range === option.id
 											? "bg-foreground text-background"
 											: "text-muted-foreground hover:text-foreground"
@@ -109,7 +121,7 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
 									{option.label}
 								</Link>
 							))}
-						</div>
+						</nav>
 						<span className="text-muted-foreground text-xs">
 							Snapshot: {stats.generatedAt.slice(0, 16).replace("T", " ")} UTC
 						</span>
@@ -122,7 +134,7 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
 					) : (
 						<>
 							<section className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-								<div className="flex flex-col gap-1 rounded-lg border border-border bg-card p-4">
+								<div className="flex min-w-0 flex-col gap-1 rounded-lg border border-border bg-card p-4">
 									<span className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Users</span>
 									<span className="font-mono text-2xl font-semibold tabular-nums">
 										{stats.totals.activeUsers.toLocaleString("en-US")}
@@ -133,14 +145,14 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
 									</span>
 									<span className="text-muted-foreground text-xs">Active in range / total accounts</span>
 								</div>
-								<div className="flex flex-col gap-1 rounded-lg border border-border bg-card p-4">
+								<div className="flex min-w-0 flex-col gap-1 rounded-lg border border-border bg-card p-4">
 									<span className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Sessions</span>
 									<span className="font-mono text-2xl font-semibold tabular-nums">
 										{stats.totals.sessions.toLocaleString("en-US")}
 									</span>
 									<span className="text-muted-foreground text-xs">Chats created or updated in range</span>
 								</div>
-								<div className="flex flex-col gap-1 rounded-lg border border-border bg-card p-4">
+								<div className="flex min-w-0 flex-col gap-1 rounded-lg border border-border bg-card p-4">
 									<span className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Total tokens</span>
 									<span
 										className="font-mono text-2xl font-semibold tabular-nums"
@@ -152,7 +164,7 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
 										In {formatCompactNumber(stats.totals.tokens.input)} · Out {formatCompactNumber(stats.totals.tokens.output)}
 									</span>
 								</div>
-								<div className="flex flex-col gap-1 rounded-lg border border-border bg-card p-4">
+								<div className="flex min-w-0 flex-col gap-1 rounded-lg border border-border bg-card p-4">
 									<span className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Cache &amp; reasoning</span>
 									<span
 										className="font-mono text-2xl font-semibold tabular-nums"
@@ -166,8 +178,8 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
 								</div>
 							</section>
 
-							<section className="flex flex-col gap-3">
-								<div className="flex items-center justify-between gap-2">
+							<section className="flex min-w-0 flex-col gap-3">
+								<div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
 									<h2 className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
 										Per-user usage ({stats.users.length})
 									</h2>
@@ -181,14 +193,17 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
 					)}
 				</div>
 			) : (
-				<div className="flex max-w-2xl flex-col gap-8">
+				<div className="flex w-full min-w-0 max-w-2xl flex-col gap-8">
 					{params.error === "provisioning" && (
-						<p role="alert" className="text-sm text-destructive">
+						<p
+							role="alert"
+							className="border-l-2 border-destructive bg-destructive/10 px-3 py-2 text-sm text-destructive"
+						>
 							The account could not be created. Check account provisioning, then use New password for the admitted address to retry.
 						</p>
 					)}
 
-					<section className="flex flex-col gap-3">
+					<section className="flex min-w-0 flex-col gap-3">
 						<h2 className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
 							Pending ({pending.length})
 						</h2>
@@ -197,14 +212,17 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
 						) : (
 							<ul className="flex flex-col divide-y divide-border rounded-lg border border-border">
 								{pending.map((request) => (
-									<li key={request.email} className="flex items-center justify-between gap-3 px-3 py-2.5">
+									<li
+										key={request.email}
+										className="flex flex-col gap-3 px-3 py-3 sm:flex-row sm:items-center sm:justify-between sm:py-2.5"
+									>
 										<div className="flex min-w-0 flex-col">
-											<span className="truncate text-sm">{request.email}</span>
+											<span className="break-all text-sm sm:truncate">{request.email}</span>
 											<span className="text-muted-foreground text-xs">
 												{new Date(request.requestedAt).toISOString().slice(0, 16).replace("T", " ")} UTC
 											</span>
 										</div>
-										<div className="flex shrink-0 gap-2">
+										<div className="flex flex-wrap items-center gap-2 sm:shrink-0">
 											<form action={approveAction}>
 												<input type="hidden" name="email" value={request.email} />
 												<Button type="submit" size="sm">
@@ -224,7 +242,7 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
 						)}
 					</section>
 
-					<section className="flex flex-col gap-3">
+					<section className="flex min-w-0 flex-col gap-3">
 						<h2 className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
 							Credential emails ({issued.length})
 						</h2>
@@ -234,8 +252,8 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
 							<ul className="flex flex-col divide-y divide-border rounded-lg border border-border">
 								{issued.map((credential) => (
 									<li key={credential.email} className="flex flex-col gap-2 px-3 py-2.5">
-										<div className="flex items-center justify-between gap-3">
-											<span className="truncate text-sm">{credential.email}</span>
+										<div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
+											<span className="min-w-0 break-all text-sm sm:truncate">{credential.email}</span>
 											<span className="text-muted-foreground shrink-0 text-xs">
 												{new Date(credential.issuedAt).toISOString().slice(0, 16).replace("T", " ")} UTC
 											</span>
@@ -248,29 +266,31 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
 													: "Email not sent yet."}
 										</p>
 										<div className="flex flex-wrap items-center gap-2">
-											<code className="min-w-0 flex-1 break-all rounded-md border border-border bg-card px-2 py-1 font-mono text-xs select-all">
+											<code className="w-full min-w-0 break-all rounded-md border border-border bg-card px-2 py-1 font-mono text-xs select-all sm:w-auto sm:flex-1">
 												{credential.password}
 											</code>
-											{credential.emailDelivery?.status !== "accepted" && (
-												<form action={retryEmailAction}>
+											<div className="flex flex-wrap items-center gap-2">
+												{credential.emailDelivery?.status !== "accepted" && (
+													<form action={retryEmailAction}>
+														<input type="hidden" name="email" value={credential.email} />
+														<Button type="submit" size="sm" variant="outline">
+															{credential.emailDelivery?.status === "failed" ? "Retry email" : "Send email"}
+														</Button>
+													</form>
+												)}
+												<form action={forgetCredentialAction}>
 													<input type="hidden" name="email" value={credential.email} />
 													<Button type="submit" size="sm" variant="outline">
-														{credential.emailDelivery?.status === "failed" ? "Retry email" : "Send email"}
+														Done
 													</Button>
 												</form>
-											)}
-											<form action={forgetCredentialAction}>
-												<input type="hidden" name="email" value={credential.email} />
-												<Button type="submit" size="sm" variant="outline">
-													Done
-												</Button>
-											</form>
-											<form action={reprovisionAction}>
-												<input type="hidden" name="email" value={credential.email} />
-												<Button type="submit" size="sm" variant="outline">
-													Reset
-												</Button>
-											</form>
+												<form action={reprovisionAction}>
+													<input type="hidden" name="email" value={credential.email} />
+													<Button type="submit" size="sm" variant="outline">
+														Reset
+													</Button>
+												</form>
+											</div>
 										</div>
 									</li>
 								))}
@@ -282,7 +302,7 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
 						</p>
 					</section>
 
-					<section className="flex flex-col gap-3">
+					<section className="flex min-w-0 flex-col gap-3">
 						<h2 className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
 							Admitted ({admitted.length})
 						</h2>
@@ -291,8 +311,11 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
 						) : (
 							<ul className="flex flex-col divide-y divide-border rounded-lg border border-border">
 								{admitted.map((address) => (
-									<li key={address} className="flex items-center justify-between gap-3 px-3 py-2.5">
-										<span className="truncate text-sm">{address}</span>
+									<li
+										key={address}
+										className="flex flex-col gap-2 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3"
+									>
+										<span className="min-w-0 break-all text-sm sm:truncate">{address}</span>
 										{!issuedEmails.has(address) ? (
 											<form action={reprovisionAction} className="shrink-0">
 												<input type="hidden" name="email" value={address} />
