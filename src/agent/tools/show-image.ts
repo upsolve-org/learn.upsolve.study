@@ -33,7 +33,7 @@ export function createShowImageTool(ctx: { chatId: string; chatStore: Pick<ChatS
 		parameters: showImageInput,
 		execute: serverExecute("show_image", showImageInput, async ({ path, caption }, { signal }): Promise<ImageFileResult> => {
 			const image = await loadLearnerImage(path, signal);
-			ctx.chatStore.saveImageSnapshot(ctx.chatId, image.snapshotId, image);
+			await ctx.chatStore.saveImageSnapshot(ctx.chatId, image.snapshotId, image);
 			const trimmed = caption?.trim();
 			const details: ShowImageDetails = {
 				path: image.path,

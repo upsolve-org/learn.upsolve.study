@@ -40,11 +40,21 @@ function readSource(file: string): string {
 }
 
 /** The side model's system prompt, composed fresh per call (an override
- *  switched on between questions lands on the next one). */
-export function composeSideChatInstructions(switches: Record<string, boolean> = {}): string {
+ *  switched on between questions lands on the next one). When `promptOverrides`
+ *  is supplied (e.g. preloaded asynchronously from `stores.promptOverrides` in
+ *  PostgreSQL mode), override text is read from that map instead of local disk. */
+export function composeSideChatInstructions(
+	switches: Record<string, boolean> = {},
+	promptOverrides?: ReadonlyMap<string, string | null>,
+): string {
 	const segments = [readSource(SIDE_BASE)];
 	for (const key of SIDE_SHARED_FRAGMENTS) {
-		const override = switches[key] === true ? readPromptOverride(key) : null;
+		const override =
+			switches[key] === true
+				? promptOverrides !== undefined
+					? (promptOverrides.get(key) ?? null)
+					: readPromptOverride(key)
+				: null;
 		segments.push(override ?? readSource(path.join(PROMPTS_DIR, ...key.split("/"))));
 	}
 	segments.push(readSource(SIDE_STYLE));
