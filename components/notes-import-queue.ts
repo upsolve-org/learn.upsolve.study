@@ -36,7 +36,7 @@ export function createNotesImportQueue(post: (files: readonly File[]) => Promise
 	const ordered = (map: Map<number, string>) => [...map].sort(([a], [b]) => a - b).map(([, text]) => text);
 	const publish = (completed = false) => {
 		snapshot = { importing: active > 0 || pending.length > 0, errors: ordered(failures), notices: ordered(notices), completion: snapshot.completion + Number(completed) };
-		for (const listener of [...listeners]) listener();
+		for (const listener of Array.from(listeners)) listener();
 	};
 	// Normalize a synchronously throwing transport to the same async settlement.
 	const send = async (file: File) => post([file]);

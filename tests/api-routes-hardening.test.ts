@@ -380,6 +380,18 @@ describe("safeReturnPath, loginErrorMessage, and /auth/callback hardening", () =
 		const okRes = getAuthCallback(new NextRequest(new URL("/auth/callback?next=%2Fchat%2Fabc%3Ftab%3Dnotes", ORIGIN)));
 		assert.equal(okRes.status, 307);
 		assert.equal(okRes.headers.get("location"), `${ORIGIN}/chat/abc?tab=notes`);
+
+		// Behind a reverse proxy, APP_ORIGIN prevents leaking internal localhost:8300 in Location
+		const prevOrigin = process.env.APP_ORIGIN;
+		process.env.APP_ORIGIN = "https://learn.upsolve.study";
+		try {
+			const proxiedRes = getAuthCallback(new NextRequest("https://localhost:8300/auth/callback?next=%2Fchat%2Fabc"));
+			assert.equal(proxiedRes.status, 307);
+			assert.equal(proxiedRes.headers.get("location"), "https://learn.upsolve.study/chat/abc");
+		} finally {
+			if (prevOrigin === undefined) delete process.env.APP_ORIGIN;
+			else process.env.APP_ORIGIN = prevOrigin;
+		}
 	});
 
 	it("loginErrorMessage explains every known code and never reflects untrusted input", () => {

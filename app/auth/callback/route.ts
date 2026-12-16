@@ -9,7 +9,9 @@ import { hostedMode, LOGIN_PATH, safeReturnPath } from "@/src/core";
  */
 export function GET(request: NextRequest) {
 	const next = safeReturnPath(request.nextUrl.searchParams.get("next"));
-	const login = new URL(LOGIN_PATH, request.url);
+	const configuredOrigin = process.env.APP_ORIGIN?.trim();
+	const base = configuredOrigin || request.url;
+	const login = new URL(LOGIN_PATH, base);
 	login.searchParams.set("next", next);
 
 	let response: Response;
@@ -17,7 +19,7 @@ export function GET(request: NextRequest) {
 		login.searchParams.set("error", "hosted_off");
 		response = NextResponse.redirect(login);
 	} else {
-		response = NextResponse.redirect(new URL(next, request.url));
+		response = NextResponse.redirect(new URL(next, base));
 	}
 
 	const cacheHeaders = {
