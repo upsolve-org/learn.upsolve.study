@@ -2,8 +2,17 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Type } from "typebox";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { hostedMode } from "../../core/hosted.ts";
 import { serverExecute } from "../tool-execute.ts";
-import { capOutput, formatSize, MAX_OUTPUT_BYTES, resolveSourcePath, sourceSearchRoots } from "./fs-shared.ts";
+import {
+	capOutput,
+	formatSize,
+	MAX_OUTPUT_BYTES,
+	resolveSourcePath,
+	sanitizeHostedError,
+	sourceSearchRoots,
+	toHostedDisplayPath,
+} from "./fs-shared.ts";
 import { resolvePolicy } from "./file-access.ts";
 
 /**
@@ -15,6 +24,7 @@ import { resolvePolicy } from "./file-access.ts";
  */
 
 const DEFAULT_LIMIT = 500;
+const MAX_LS_LIMIT = 10_000;
 
 const lsInput = Type.Object({
 	path: Type.Optional(
@@ -30,40 +40,48 @@ export const lsTool: AgentTool<typeof lsInput> = {
 	label: "ls",
 	description: `List directory contents, or list the allowed folder paths when restriction is enabled and no path is supplied. Inspect a listed folder by supplying its path. Returns entries sorted alphabetically, with '/' suffix for directories. Includes dotfiles. Output is truncated to ${DEFAULT_LIMIT} entries or ${formatSize(MAX_OUTPUT_BYTES)} (whichever is hit first).`,
 	parameters: lsInput,
-	execute: serverExecute("ls", lsInput, async (input) => {
+	execute: serverExecute("ls", lsInput, async (input, ctx) => {
+		if (ctx?.signal?.aborted) return "Operation aborted";
+		const hosted = hostedMode();
 		const policy = resolvePolicy();
 		if (!input.path && policy.restricted) {
 			const { roots, notices } = sourceSearchRoots(undefined, policy);
-			const limit = Math.max(0, input.limit ?? DEFAULT_LIMIT);
-			const { content, truncated } = capOutput(["Allowed folders:", ...roots.slice(0, limit)]);
+			const limit = Math.max(0, Math.min(input.limit ?? DEFAULT_LIMIT, MAX_LS_LIMIT));
+			const displayRoots = hosted ? roots.map((root) => toHostedDisplayPath(root)) : roots;
+			const { content, truncated } = capOutput(["Allowed folders:", ...displayRoots.slice(0, limit)]);
 			if (roots.length > limit) notices.push(`${limit} entries limit`);
 			if (truncated) notices.push(`${formatSize(MAX_OUTPUT_BYTES)} limit`);
 			return notices.length ? `${content}\n\n[${notices.join(". ")}]` : content;
 		}
 		const dirPath = resolveSourcePath(input.path, policy);
+		const displayDir = hosted ? toHostedDisplayPath(dirPath) : dirPath;
 
 		let stat;
 		try {
 			stat = await fs.stat(dirPath);
 		} catch {
-			throw new Error(`Path not found: ${dirPath}`);
+			throw new Error(`Path not found: ${displayDir}`);
 		}
-		if (!stat.isDirectory()) throw new Error(`Not a directory: ${dirPath}`);
+		if (!stat.isDirectory()) throw new Error(`Not a directory: ${displayDir}`);
 
 		let entries: string[];
 		try {
 			entries = await fs.readdir(dirPath);
 		} catch (e) {
-			throw new Error(`Cannot read directory: ${(e as Error).message}`);
+			throw new Error(`Cannot read directory: ${hosted ? sanitizeHostedError(e, displayDir) : (e as Error).message}`);
 		}
 
 		// pi: alphabetical, case-insensitive.
 		entries.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
 
-		const effectiveLimit = input.limit ?? DEFAULT_LIMIT;
+		const effectiveLimit = Math.max(0, Math.min(input.limit ?? DEFAULT_LIMIT, MAX_LS_LIMIT));
 		const lines: string[] = [];
 		let entryLimitReached = false;
 		for (const entry of entries) {
+			if (ctx?.signal?.aborted) {
+				if (lines.length === 0) return "Operation aborted";
+				break;
+			}
 			if (lines.length >= effectiveLimit) {
 				entryLimitReached = true;
 				break;
@@ -73,7 +91,7 @@ export const lsTool: AgentTool<typeof lsInput> = {
 				const entryStat = await fs.stat(fullPath);
 				lines.push(entryStat.isDirectory() ? `${entry}/` : entry);
 			} catch {
-				// pi: skip entries it cannot stat
+				// pi: skip entries it cannot stat (and in restricted/hosted mode, entries that escape the jail)
 			}
 		}
 
