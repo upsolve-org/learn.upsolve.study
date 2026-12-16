@@ -690,9 +690,14 @@ describe("Hosted PDF reader tenant jail and path non-disclosure", () => {
 			await fsp.rm(escapeDir, { force: true });
 		}
 
-		// 5. Expired upload (> 7 days) is rejected cleanly without falling back to unverified disk access
+		// 5. Default retention keeps >7-day uploads readable; explicit TTL opt-in rejects cleanly without unverified disk access
+		const persistedAfterSevenDays = await runAsOwner(OWNER_A, () =>
+			resolveUploadedAttachmentPath(savedA.virtualPath, now + ATTACHMENT_TTL_MS + 60_000),
+		);
+		assert.ok(persistedAfterSevenDays, "uploads persist past 7 days by default");
+
 		const expiredRes = await runAsOwner(OWNER_A, async () => {
-			setUploadPathResolver((raw) => resolveUploadedAttachmentPath(raw, now + ATTACHMENT_TTL_MS + 60_000));
+			setUploadPathResolver((raw) => resolveUploadedAttachmentPath(raw, now + ATTACHMENT_TTL_MS + 60_000, ATTACHMENT_TTL_MS));
 			return runPdfReaderAgent({ path: savedA.virtualPath, question: "expired" }, { engine: forbidEngine });
 		});
 		assert.match(expiredRes.brief, /^PDF failed: Access denied:/);

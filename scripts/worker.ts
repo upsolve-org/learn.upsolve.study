@@ -37,11 +37,12 @@ import { setRemoteJobDelivery } from "../src/server/jobs.ts";
 import { jobRunner } from "../src/server/chat-handler.ts";
 import { abortAllLiveJobs, fireJobAbort, isJobLive } from "../src/agent/subagents/aborts.ts";
 import { setUploadPathResolver } from "../src/agent/tools/file-access.ts";
-import { purgeExpiredAttachments, resolveUploadedAttachmentPath } from "../src/server/attachments.ts";
+import { attachmentTtlMs, purgeExpiredAttachments, resolveUploadedAttachmentPath } from "../src/server/attachments.ts";
 import type { JobToolInput } from "../src/agent/subagents/runner.ts";
 
-// Daily background cleanup for expired (> 7 day) web uploads. Started inside
-// main() so importing this module in tests never leaks a top-level timer.
+// Optional daily background cleanup for expired web uploads when
+// ATTACHMENT_TTL_DAYS is explicitly configured. Started inside main() so
+// importing this module in tests never leaks a top-level timer.
 const ATTACHMENT_SWEEP_MS = 24 * 60 * 60 * 1000;
 let attachmentSweepTimer: ReturnType<typeof setInterval> | undefined;
 
@@ -56,6 +57,7 @@ const abortChecksInFlight = new Set<string>();
 
 function startAttachmentSweep(): void {
 	stopAttachmentSweep();
+	if (attachmentTtlMs() === null) return;
 	let sweeping = false;
 	attachmentSweepTimer = setInterval(() => {
 		if (sweeping) return;
