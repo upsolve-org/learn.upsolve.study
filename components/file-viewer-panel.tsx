@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { ExternalLinkIcon, FileTextIcon, XIcon } from "lucide-react";
+import { DownloadIcon, ExternalLinkIcon, FileTextIcon, RefreshCwIcon, XIcon } from "lucide-react";
 import type { UploadedAttachmentRef } from "@/src/core";
 
 /** Rendered text preview cap (256 KB). Longer files preview their head and
@@ -15,46 +15,117 @@ export interface FileViewerPanelProps {
 	onClose: () => void;
 }
 
+type PreviewState =
+	| { key: string; status: "loading" }
+	| { key: string; status: "error"; message: string }
+	| { key: string; status: "text"; content: string }
+	| { key: string; status: "pdf"; src: string };
+
+async function readPreviewError(res: Response, contentType: string): Promise<string> {
+	if (contentType.includes("application/json")) {
+		const body = (await res.json().catch(() => ({}))) as { error?: unknown; message?: unknown };
+		if (typeof body.error === "string" && body.error.trim().length > 0) return body.error.trim();
+		if (typeof body.message === "string" && body.message.trim().length > 0) return body.message.trim();
+	} else if (!contentType.includes("text/html")) {
+		const raw = (await res.text().catch(() => "")).trim();
+		if (raw.startsWith("{")) {
+			try {
+				const body = JSON.parse(raw) as { error?: unknown; message?: unknown };
+				if (typeof body.error === "string" && body.error.trim().length > 0) return body.error.trim();
+				if (typeof body.message === "string" && body.message.trim().length > 0) return body.message.trim();
+			} catch {
+				// Fall through to status message.
+			}
+		}
+	}
+	if (res.status === 404) return "Attachment not found or expired.";
+	if (res.status === 401 || res.status === 403) return "You don't have access to this file.";
+	return `Could not load file (${res.status}).`;
+}
+
 export function FileViewerPanel({ files, activePath, onSelect, onClose }: FileViewerPanelProps) {
 	const active = files.find((f) => f.path === activePath) ?? files[0] ?? null;
-	const [textState, setTextState] = useState<{ url: string; content: string | null; error: string | null }>({
-		url: "",
-		content: null,
-		error: null,
-	});
+	const activeKind = active?.kind ?? null;
+	const activeUrl = active?.url ?? null;
+	const [retryNonce, setRetryNonce] = useState(0);
+	const activeKey = activeKind && activeUrl ? `${activeKind}:${activeUrl}:${retryNonce}` : "";
+	const [preview, setPreview] = useState<PreviewState>({ key: "", status: "loading" });
 
 	useEffect(() => {
-		if (!active || active.kind !== "text") return;
+		if (!activeKind || !activeUrl) return;
 		const controller = new AbortController();
-		setTextState({ url: active.url, content: null, error: null });
-		fetch(active.url, { signal: controller.signal, cache: "no-store" })
+		let objectUrl: string | null = null;
+		const key = `${activeKind}:${activeUrl}:${retryNonce}`;
+		setPreview({ key, status: "loading" });
+
+		fetch(activeUrl, { signal: controller.signal, cache: "no-store" })
 			.then(async (res) => {
+				const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
 				if (!res.ok) {
-					const body = (await res.json().catch(() => ({}))) as { error?: string };
-					throw new Error(body.error ?? `Could not load file (${res.status})`);
+					throw new Error(await readPreviewError(res, contentType));
 				}
-				return res.text();
-			})
-			.then((content) => {
-				if (!controller.signal.aborted) {
-					setTextState({ url: active.url, content, error: null });
+				if (activeKind === "pdf") {
+					if (contentType.includes("application/json")) {
+						const body = (await res.json().catch(() => ({}))) as { error?: unknown; message?: unknown };
+						const msg =
+							typeof body.error === "string" && body.error.trim().length > 0
+								? body.error.trim()
+								: typeof body.message === "string" && body.message.trim().length > 0
+									? body.message.trim()
+									: "Could not load PDF file.";
+						throw new Error(msg);
+					}
+					if (contentType.includes("text/html")) {
+						throw new Error("Could not load PDF preview. Please try again.");
+					}
+					const blob = await res.blob();
+					if (controller.signal.aborted) return;
+					if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+						try {
+							const pdfBlob =
+								blob.type === "application/pdf" ? blob : new Blob([blob], { type: "application/pdf" });
+							objectUrl = URL.createObjectURL(pdfBlob);
+						} catch {
+							objectUrl = null;
+						}
+					}
+					if (controller.signal.aborted) {
+						if (objectUrl && typeof URL.revokeObjectURL === "function") {
+							URL.revokeObjectURL(objectUrl);
+							objectUrl = null;
+						}
+						return;
+					}
+					setPreview({ key, status: "pdf", src: objectUrl ?? activeUrl });
+				} else {
+					const content = await res.text();
+					if (!controller.signal.aborted) {
+						setPreview({ key, status: "text", content });
+					}
 				}
 			})
 			.catch((err) => {
 				if (!controller.signal.aborted) {
-					setTextState({
-						url: active.url,
-						content: null,
-						error: err instanceof Error ? err.message : "Could not load file.",
+					setPreview({
+						key,
+						status: "error",
+						message: err instanceof Error && err.message ? err.message : "Could not load file.",
 					});
 				}
 			});
-		return () => controller.abort();
-	}, [active]);
+
+		return () => {
+			controller.abort();
+			if (objectUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+				URL.revokeObjectURL(objectUrl);
+				objectUrl = null;
+			}
+		};
+	}, [activeKind, activeUrl, retryNonce]);
 
 	if (!active) return null;
 
-	const loadingText = active.kind === "text" && (textState.url !== active.url || (textState.content === null && textState.error === null));
+	const loading = preview.key !== activeKey || preview.status === "loading";
 
 	return (
 		<aside
@@ -85,6 +156,16 @@ export function FileViewerPanel({ files, activePath, onSelect, onClose }: FileVi
 				)}
 				<a
 					href={active.url}
+					download={active.filename}
+					aria-label={`Download ${active.filename}`}
+					title="Download file"
+					data-testid="file-viewer-download"
+					className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+				>
+					<DownloadIcon aria-hidden="true" className="size-3.5" />
+				</a>
+				<a
+					href={active.url}
 					target="_blank"
 					rel="noopener noreferrer"
 					aria-label="Open file in new tab"
@@ -105,35 +186,50 @@ export function FileViewerPanel({ files, activePath, onSelect, onClose }: FileVi
 			</header>
 
 			<div className="flex min-h-0 flex-1 flex-col">
-				{active.kind === "pdf" ? (
+				{loading ? (
+					<p data-testid="file-viewer-loading" className="p-4 text-xs text-muted-foreground">
+						Loading {active.filename}…
+					</p>
+				) : preview.status === "error" ? (
+					<div
+						role="alert"
+						data-testid="file-viewer-error"
+						className="flex flex-col items-start gap-3 p-4 text-xs"
+					>
+						<p className="text-destructive">{preview.message}</p>
+						<button
+							type="button"
+							data-testid="file-viewer-retry"
+							onClick={() => setRetryNonce((n) => n + 1)}
+							className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+						>
+							<RefreshCwIcon aria-hidden="true" className="size-3" />
+							Retry
+						</button>
+					</div>
+				) : preview.status === "pdf" ? (
 					<iframe
-						key={active.url}
-						src={active.url}
+						key={preview.src}
+						src={preview.src}
 						title={active.filename}
 						data-testid="file-viewer-pdf"
 						className="h-full w-full flex-1 border-0 bg-muted/20"
 					/>
-				) : loadingText ? (
-					<p className="p-4 text-xs text-muted-foreground">Loading {active.filename}…</p>
-				) : textState.error ? (
-					<p role="alert" className="p-4 text-xs text-destructive">
-						{textState.error}
-					</p>
 				) : (
 					<>
-						{textState.content !== null && textState.content.length > MAX_PREVIEW_CHARS && (
+						{preview.content.length > MAX_PREVIEW_CHARS && (
 							<p
 								data-testid="file-viewer-truncated"
 								className="shrink-0 border-b border-border bg-muted/40 px-3 py-1.5 text-[11px] text-muted-foreground"
 							>
-								Showing first 256 KB — open in new tab for the full file.
+								Showing first 256 KB — open in new tab or download for the full file.
 							</p>
 						)}
 						<pre
 							data-testid="file-viewer-text"
 							className="h-full min-w-0 flex-1 overflow-auto p-4 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-foreground [overflow-wrap:anywhere]"
 						>
-							{textState.content === null ? null : textState.content.slice(0, MAX_PREVIEW_CHARS)}
+							{preview.content.slice(0, MAX_PREVIEW_CHARS)}
 						</pre>
 					</>
 				)}

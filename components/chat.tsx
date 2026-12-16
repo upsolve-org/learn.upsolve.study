@@ -50,7 +50,9 @@ import { JobsContext } from "@/components/jobs-context";
 import { StatsBar } from "@/components/stats-bar";
 import { useServerEvent, useServerResync } from "@/components/server-events";
 import {
-	collectUploadedAttachments,
+	collectUploadedAttachmentsFromMessages,
+	mergeActiveUploadedFile,
+	parseUploadedAttachmentPath,
 	isProviderKeyRefusal,
 	firstSourceTextParts,
 	cliContextWindowOf,
@@ -1066,20 +1068,22 @@ export function Chat({
 	closeSideThreadRef.current = closeSideThread;
 
 	// Right-side uploaded file viewer (PDF / text / Markdown side-by-side with chat).
-	const uploadedFiles = useMemo(() => {
-		const texts: string[] = [];
-		for (const message of messages) {
-			for (const part of message.parts) {
-				if (part.type === "text" && part.text) texts.push(part.text);
-			}
-		}
-		return collectUploadedAttachments(texts);
-	}, [messages]);
+	const queuedSteers = useMemo(() => visibleQueuedSteers(steerQueue, nativeMessages), [steerQueue, nativeMessages]);
+	const uploadedFiles = useMemo(
+		() => collectUploadedAttachmentsFromMessages(messages, queuedSteers.map((s) => s.text)),
+		[messages, queuedSteers],
+	);
 	const [openFilePath, setOpenFilePath] = useState<string | null>(null);
 	const openFileViewer = useCallback((path: string) => {
+		const ref = parseUploadedAttachmentPath(path);
+		if (!ref) return;
 		if (sideThread.state?.mode === "panel") closeSideThreadRef.current();
-		setOpenFilePath(path);
+		setOpenFilePath(ref.path);
 	}, [sideThread.state?.mode]);
+	const viewerFiles = useMemo(
+		() => mergeActiveUploadedFile(uploadedFiles, openFilePath),
+		[uploadedFiles, openFilePath],
+	);
 	const fileViewerActions = useMemo(() => ({ openFile: openFileViewer }), [openFileViewer]);
 	useEffect(() => {
 		if (sideThread.state?.mode === "panel") setOpenFilePath(null);
@@ -1742,7 +1746,7 @@ export function Chat({
 					{/* The plan chip (owner, plan-placement round): session-level
 					    structure beside the phase chip — access to the full-DAG popup
 					    at every width; the marginalia is the wide-screen glance view. */}
-					{uploadedFiles.length > 0 && (
+					{viewerFiles.length > 0 && (
 						<Hint label={openFilePath ? "Hide uploaded file" : "View uploaded file"} side="bottom">
 							<button
 								type="button"
@@ -1751,8 +1755,8 @@ export function Chat({
 									blurAfterPointerClick(e);
 									if (openFilePath) {
 										setOpenFilePath(null);
-									} else if (uploadedFiles[0]) {
-										openFileViewer(uploadedFiles[0].path);
+									} else if (viewerFiles[0]) {
+										openFileViewer(viewerFiles[0].path);
 									}
 								}}
 								className={`lh-no-drag flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs font-medium uppercase tracking-wide transition-colors ${
@@ -1762,7 +1766,7 @@ export function Chat({
 								}`}
 							>
 								<FileTextIcon className="size-3.5 text-primary" aria-hidden />
-								{uploadedFiles.length > 1 ? `Files (${uploadedFiles.length})` : "File"}
+								{viewerFiles.length > 1 ? `Files (${viewerFiles.length})` : "File"}
 							</button>
 						</Hint>
 					)}
@@ -2154,7 +2158,7 @@ export function Chat({
 					onReserve={setDockReserve}
 					dictationSlot={<DictationBar dictation={dictation} disabled={pluginOwnsDock && !pluginMicAvailable} />}
 					dictationCancel={dictation.cancel}
-					queuedSteers={visibleQueuedSteers(steerQueue, nativeMessages)}
+					queuedSteers={queuedSteers}
 					setupCta={
 						zeroKeys ? (
 							<ZeroKeysPill onOpen={() => setSetupOpen(true)} />
@@ -2238,9 +2242,9 @@ export function Chat({
 						/>
 					</SideThreadPanel>
 				)}
-				{openFilePath && uploadedFiles.length > 0 && (
+				{openFilePath && viewerFiles.length > 0 && (
 					<FileViewerPanel
-						files={uploadedFiles}
+						files={viewerFiles}
 						activePath={openFilePath}
 						onSelect={setOpenFilePath}
 						onClose={() => setOpenFilePath(null)}

@@ -34,19 +34,27 @@ export interface FilePathChipProps {
 	className?: string;
 }
 
-/** Pure presentation by default; when rendered inside a transcript with
- *  FileViewerContext, owner-scoped `/uploads/...` chips open the side viewer. */
+/** Pure presentation by default; when rendered with FileViewerContext (in
+ *  transcripts or inside contentEditable composer drafts), owner-scoped
+ *  `/uploads/...` chips open the side viewer. */
 export function FilePathChip({ path, contentEditable, className }: FilePathChipProps) {
 	const fileViewer = useContext(FileViewerContext);
 	const label = filePathLabel(path);
 	const Icon = isDirectoryReference(path) ? Folder : fileIcon(label);
-	const uploaded = contentEditable === undefined && fileViewer ? parseUploadedAttachmentPath(path) : null;
+	const uploaded = fileViewer ? parseUploadedAttachmentPath(path) : null;
 	if (uploaded && fileViewer) {
 		return (
 			<button
 				type="button"
+				contentEditable={contentEditable}
 				aria-label={`View ${label}`}
 				title={`View ${label} in side panel`}
+				onMouseDown={(event) => event.preventDefault()}
+				onKeyDown={(event) => {
+					if (contentEditable === false && (event.key === "Enter" || event.key === " ")) {
+						event.stopPropagation();
+					}
+				}}
 				onClick={() => fileViewer.openFile(uploaded.path)}
 				className={`inline-flex max-w-full cursor-pointer items-center gap-1 rounded border bg-muted/50 px-1.5 py-0.5 align-middle text-sm transition-colors hover:border-primary/50 hover:bg-accent/70${className ? ` ${className}` : ""}`}
 			>
