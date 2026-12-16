@@ -46,9 +46,12 @@ setTimeout(post,50);
 setTimeout(post,400);
 })();</script>`;
 
-/** Inject the bridge before </body> (or at the end of a body-less document). */
+/** Inject the bridge before the final </body> (or at the end of a body-less document). */
 export function buildDemoSrcDoc(html: string): string {
-	if (/<\/body>/i.test(html)) return html.replace(/<\/body>/i, `${DEMO_BRIDGE_SCRIPT}</body>`);
+	const match = /<\/body>(?![\s\S]*<\/body>)/i.exec(html);
+	if (match) {
+		return `${html.slice(0, match.index)}${DEMO_BRIDGE_SCRIPT}${html.slice(match.index)}`;
+	}
 	return `${html}${DEMO_BRIDGE_SCRIPT}`;
 }
 
@@ -61,6 +64,7 @@ export const INITIAL_DEMO_BRIDGE_STATE: DemoBridgeState = { height: null, error:
 
 const MIN_HEIGHT = 80;
 const MAX_HEIGHT = 2400;
+const MAX_ERROR_LENGTH = 500;
 
 /** Pure reducer over incoming postMessage data (contracts.ts DemoBridgeMessage). */
 export function reduceDemoBridgeState(state: DemoBridgeState, data: unknown): DemoBridgeState {
@@ -72,7 +76,8 @@ export function reduceDemoBridgeState(state: DemoBridgeState, data: unknown): De
 		return height === state.height ? state : { ...state, height };
 	}
 	if (message.type === "demo-error") {
-		const text = typeof message.message === "string" && message.message.trim() ? message.message : "unknown error";
+		const raw = typeof message.message === "string" ? message.message.trim() : "";
+		const text = raw ? raw.slice(0, MAX_ERROR_LENGTH) : "unknown error";
 		return text === state.error ? state : { ...state, error: text };
 	}
 	return state;
@@ -103,7 +108,7 @@ export function DemoOutputCard({
 	const result = output as DemoResult | undefined;
 	if (!result || typeof result.html !== "string" || typeof result.title !== "string") {
 		return (
-			<div className="rounded-xl border bg-card p-4 text-sm text-muted-foreground">
+			<div role="status" className="min-w-0 max-w-full rounded-xl border bg-card p-4 text-sm text-muted-foreground">
 				Demo completed, but the result could not be displayed.
 			</div>
 		);
@@ -111,12 +116,12 @@ export function DemoOutputCard({
 	const failed = result.html.length === 0;
 	if (failed) {
 		return (
-			<div className="rounded-xl border bg-card p-4 text-card-foreground" data-testid="demo-card-failed">
+			<div role="alert" className="min-w-0 max-w-full rounded-xl border bg-card p-4 text-card-foreground" data-testid="demo-card-failed">
 				<div className="flex items-center gap-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">
 					Interactive demo
 					<span className="rounded bg-error/15 px-1.5 py-0.5 text-error">failed</span>
 				</div>
-				<p className="mt-2 text-sm text-muted-foreground">{result.notes ?? "The demo could not be built."}</p>
+				<p className="mt-2 break-words [overflow-wrap:anywhere] text-sm text-muted-foreground">{result.notes ?? "The demo could not be built."}</p>
 			</div>
 		);
 	}
@@ -150,19 +155,27 @@ function DemoFrame({
 	const toggleInverted = (next: boolean) => {
 		setInverted(next);
 		if (!actions?.chatId || !messageId) return;
-		void fetch(`/api/chats/${actions.chatId}/artifact-ui`, {
+		void fetch(`/api/chats/${encodeURIComponent(actions.chatId)}/artifact-ui`, {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({ input: { messageId, inverted: next } }),
 		}).catch(() => {});
 	};
 	const srcDoc = useMemo(() => buildDemoSrcDoc(html), [html]);
+	const accessibleTitle = title.trim() || "Interactive demo";
+
+	useEffect(() => {
+		setState(INITIAL_DEMO_BRIDGE_STATE);
+	}, [html]);
 
 	useEffect(() => {
 		const onMessage = (event: MessageEvent) => {
-			// Only messages from THIS demo's iframe (the sandbox gives it an
-			// opaque origin; the window reference still matches).
-			if (!iframeRef.current || event.source !== iframeRef.current.contentWindow) return;
+			// Only messages from THIS demo's sandboxed iframe (opaque origin "null"
+			// in browsers; require non-null contentWindow so spoofed null-source
+			// messages can never match an uninitialized iframe).
+			const frameWindow = iframeRef.current?.contentWindow;
+			if (!frameWindow || event.source !== frameWindow) return;
+			if (event.origin !== "null" && event.origin !== "") return;
 			setState((prev) => reduceDemoBridgeState(prev, event.data));
 		};
 		window.addEventListener("message", onMessage);
@@ -170,7 +183,7 @@ function DemoFrame({
 	}, []);
 
 	return (
-		<div className="rounded-xl border bg-card p-4 text-card-foreground" data-testid="demo-card">
+		<div className="min-w-0 max-w-full overflow-hidden rounded-xl border bg-card p-4 text-card-foreground" data-testid="demo-card">
 			{/* Caption header (owner, 2026-10-07): kind label + title in the
 			   label's size/tracking (title normal-case, foreground) — the
 			   figure card's grammar plus a name. Switch + download far right. */}
@@ -210,10 +223,11 @@ function DemoFrame({
 			)}
 			<iframe
 				ref={iframeRef}
-				title={title}
+				title={accessibleTitle}
 				// allow-scripts ONLY — no allow-same-origin: the demo can run code
 				// but never touch the app's storage, cookies, or DOM.
 				sandbox="allow-scripts"
+				referrerPolicy="no-referrer"
 				srcDoc={srcDoc}
 				// scrolling OFF (owner, 2026-10-07): the bridge auto-sizes the
 				// iframe to its content, so an internal scrollbar can only appear
@@ -221,7 +235,7 @@ function DemoFrame({
 				// the wheel (session scrolling stalls over the demo). With
 				// scrolling disabled the wheel chains straight to the session.
 				scrolling="no"
-				className="mt-2 w-full rounded-lg border bg-white"
+				className="mt-2 block w-full max-w-full rounded-lg border bg-white"
 				// content-box: the bridge reports the CONTENT height — with the
 				// preflight's border-box the 2px border would eat into it and clip
 				// the bottom of the demo (smoke finding, 2026-10-07).
@@ -247,11 +261,12 @@ export function DemoErrorChip({
 }) {
 	return (
 		<div
-			className="mt-2 flex flex-wrap items-center gap-2 rounded-lg bg-error/10 px-3 py-2 text-sm text-error"
+			role="alert"
+			className="mt-2 flex min-w-0 max-w-full flex-wrap items-center gap-2 rounded-lg bg-error/10 px-3 py-2 text-sm text-error"
 			data-testid="demo-error-chip"
 		>
 			<span className="font-medium">This demo threw an error</span>
-			<span className="min-w-0 flex-1 truncate font-mono text-xs" title={message}>
+			<span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] font-mono text-xs" title={message}>
 				{message}
 			</span>
 			{onSend && (
