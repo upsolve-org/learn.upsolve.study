@@ -66,6 +66,13 @@ Numbered findings with inline source citations:
 ## Gaps
 What couldn't be answered. Suggested next steps.`;
 
+/** Appended when no search engine is configured as the job starts, so the
+ *  researcher does not spend a turn finding out. */
+const NO_SEARCH_NOTICE = `web_search is unavailable for this job because no search engine is configured. Do not call it. Go straight to web_fetch with URLs from the task or authoritative pages you know, and say in your brief that search was unavailable.`;
+
+/** The one extra, tool-less turn when the turn cap lands before a brief. */
+const FINAL_WRITE_UP = `Research is over and no more tools are available. Write your final brief now, in the required format, using only what you have already gathered. If that does not fully answer the question, say what is missing under Gaps. Never invent findings or sources.`;
+
 export const DEFAULT_RESEARCH_MAX_TURNS = 12;
 export const MAX_RESEARCH_TURNS = 24;
 export const MAX_RESEARCH_PROMPT_CHARS = 64_000;
@@ -83,7 +90,8 @@ export interface ResearcherRunOptions {
 	 *  to this per-job temp dir — PDFs from the web, read page-level. The
 	 *  runner owns its lifecycle (mkdtemp before, rm after). */
 	pdfDir?: string;
-	/** Max agent turns (default 12, clamped to [1, 24]). */
+	/** Max research turns (default 12, clamped to [1, 24]). A run that spends
+	 *  them all without a brief gets one more, tool-less, to write it. */
 	maxTurns?: number;
 	abortSignal?: AbortSignal;
 	onUsage?: (usage: Usage) => void;
@@ -132,7 +140,8 @@ export async function runResearcherAgent(prompt: string, opts: ResearcherRunOpti
 		role: "researcher",
 		prompt: boundedPrompt,
 		engine: opts.engine,
-		systemPrompt: INSTRUCTIONS,
+		systemPrompt: safeSearch() ? INSTRUCTIONS : `${INSTRUCTIONS}\n\n${NO_SEARCH_NOTICE}`,
+		finalWriteUp: FINAL_WRITE_UP,
 		maxTurns: clampTurns(opts.maxTurns),
 		abortSignal: opts.abortSignal,
 		onUsage: opts.onUsage,

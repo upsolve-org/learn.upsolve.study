@@ -546,7 +546,8 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 			if (loop.abortSignal.aborted) return;
 			const reason = err instanceof Error ? err.message : String(err);
 			await recordJobError(jobId, reason);
-			await finishJob(jobId, { brief: `Research failed: ${reason}`, sources: [] });
+			// Keep the pages it opened: the only trace of the work on a failure.
+			await finishJob(jobId, { brief: `Research failed: ${reason}`, sources: triedPages(fetchedUrls), failed: true });
 		} finally {
 			if (pdfDir) {
 				await fs.rm(pdfDir, { recursive: true, force: true }).catch((error: unknown) => {
@@ -739,4 +740,10 @@ export function parseSources(brief: string, fetchedUrls: string[]): ResearchResu
 		}
 	}
 	return sources.slice(0, 10);
+}
+
+/** The pages a failed research run opened, titled by address: several often
+ * share a host, and there is no brief to name them. */
+function triedPages(fetchedUrls: string[]): ResearchResult["sources"] {
+	return parseSources("", fetchedUrls).map(({ url }) => ({ title: url.replace(/^https?:\/\//i, ""), url }));
 }

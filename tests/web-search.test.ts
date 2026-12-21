@@ -182,6 +182,70 @@ describe("keyless researcher loop", () => {
 	}
 });
 
+describe("researcher final write-up", () => {
+	const source = "https://example.com/source";
+	const fetchCall = (id: string) => fauxAssistantMessage(
+		[fauxText("Let me read one more page."), fauxToolCall("web_fetch", { url: source }, { id })], { stopReason: "toolUse" },
+	);
+	async function run(steps: FauxResponseStep[], maxTurns: number, search?: () => SearchProvider | null) {
+		const faux = createFauxCore({});
+		faux.setResponses(steps);
+		let calls = 0;
+		safeFetchOverride.current = (async () =>
+			new Response("Page content", { headers: { "content-type": "text/plain" } })) as typeof fetch;
+		try {
+			const text = await runResearcherAgent("Question", {
+				engine: { model: faux.getModel(), streamFn: faux.streamSimple }, maxTurns, search, onUsage: () => { calls++; },
+			});
+			return { text, calls };
+		} finally {
+			safeFetchOverride.current = undefined;
+		}
+	}
+
+	it("the turn cap landing on a tool call earns one tool-less turn that sees everything gathered", async () => {
+		const out = await run([
+			fetchCall("f1"),
+			fetchCall("f2"),
+			(context) => {
+				const last = context.messages.at(-1);
+				assert.equal(last?.role, "user");
+				assert.match(JSON.stringify(last), /Write your final brief now/);
+				assert.equal(context.messages.filter((m) => m.role === "toolResult").length, 2);
+				const removed = context.messages.flatMap((m) => m.role === "system" ? m.toolsRemoved ?? [] : []).map((t) => t.name);
+				assert.deepEqual(removed.sort(), ["web_fetch", "web_search"]);
+				return fauxAssistantMessage([fauxText("The brief.")]);
+			},
+		], 2);
+		assert.deepEqual(out, { text: "The brief.", calls: 3 });
+	});
+
+	it("an empty final reply before the cap also earns the write-up", async () => {
+		const out = await run([fetchCall("f1"), fauxAssistantMessage([]), fauxAssistantMessage([fauxText("The brief.")])], 12);
+		assert.deepEqual(out, { text: "The brief.", calls: 3 });
+	});
+
+	it("a run that already wrote its brief gets no extra turn, even on the last one", async () => {
+		assert.deepEqual(await run([fetchCall("f1"), fauxAssistantMessage([fauxText("Done.")])], 2), { text: "Done.", calls: 2 });
+	});
+
+	it("the write-up happens once: a second empty reply ends the run", async () => {
+		assert.deepEqual(await run([fetchCall("f1"), fauxAssistantMessage([])], 1), { text: "", calls: 2 });
+	});
+
+	it("says up front that search is unavailable, only when it is", async () => {
+		const prompts: string[] = [];
+		const capture: FauxResponseStep = (context) => {
+			prompts.push(JSON.stringify(context.messages.find((m) => m.role === "system")));
+			return fauxAssistantMessage([fauxText("Done.")]);
+		};
+		await run([capture], 12, () => null);
+		await run([capture], 12, () => stubProvider());
+		assert.match(prompts[0]!, /web_search is unavailable for this job/);
+		assert.doesNotMatch(prompts[1]!, /web_search is unavailable for this job/);
+	});
+});
+
 /** Minimal in-memory JobStore — registry tests never touch the fs. */
 function fakeJobStore(): JobStore {
 	const jobs = new Map<string, JobRecord>();

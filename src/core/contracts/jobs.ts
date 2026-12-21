@@ -210,6 +210,9 @@ export interface ResearchResult {
 	/** Rendered as links, so only http(s) URLs belong here (isWebSourceUrl).
 	 *  Records saved before that rule may still hold other schemes. */
 	sources: { title: string; url: string }[];
+	/** Set on a failed run, whose sources are the pages it opened. Older failure
+	 *  records lack it and have no sources. */
+	failed?: true;
 }
 
 /** True for http(s) URLs: the only research sources that become links. */
@@ -354,7 +357,7 @@ export function isSubagentFailure(
 	if (kind === "plugin") return (result as PluginBackgroundResult).outcome.status !== "succeeded";
 	if (kind === "research") {
 		const r = result as ResearchResult;
-		return r.sources.length === 0 && /^Research failed:/i.test(r.brief);
+		return r.failed === true || (r.sources.length === 0 && /^Research failed:/i.test(r.brief));
 	}
 	if (kind === "demo") {
 		const r = result as DemoResult;

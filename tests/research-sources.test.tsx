@@ -35,6 +35,14 @@ describe("research sources", () => {
 		assert.deepEqual(sources, [{ title: "the paper", url: "https://example.com/paper" }]);
 	});
 
+	it("a failed run lists its pages as tried, not as sources", () => {
+		const sources = [{ title: "example.com/a", url: "https://example.com/a" }];
+		const failed = renderToStaticMarkup(ResearchBriefCard({ output: { brief: "Research failed: x", sources, failed: true } }));
+		assert.match(failed, /Pages tried/);
+		assert.match(failed, /href="https:\/\/example\.com\/a"/);
+		assert.match(renderToStaticMarkup(ResearchBriefCard({ output: { brief: "Brief.", sources } })), />\s*Sources\s*</);
+	});
+
 	it("a saved non-http(s) source renders as plain text, never a link", () => {
 		const html = renderToStaticMarkup(
 			ResearchBriefCard({

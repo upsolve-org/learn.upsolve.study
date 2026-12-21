@@ -33,6 +33,10 @@ export interface SubagentRunOptions {
 	prompt?: string;
 	/** Max model calls (the old stepCountIs safety net). */
 	maxTurns: number;
+	/** For runs whose deliverable is their final text: when the run would end
+	 * without one (turn cap hit on a tool call, or an empty final reply), send
+	 * this as a user message and allow ONE extra tool-less model call. */
+	finalWriteUp?: string;
 	/** Abort mid-model-call (the real-kill semantics). */
 	abortSignal?: AbortSignal;
 	/** Money channel: one call per model request. */
@@ -72,10 +76,18 @@ export function subagentEngine(role: ModelRole | undefined, override?: PiEngine)
 	return piEngineFor(role);
 }
 
+function messageText(message: AssistantMessage): string {
+	return message.content
+		.filter((c): c is { type: "text"; text: string } => c.type === "text")
+		.map((c) => c.text)
+		.join("");
+}
+
 export async function runSubagent(tools: AgentTool<any, any>[], opts: SubagentRunOptions): Promise<SubagentRunResult> {
 	if (opts.abortSignal?.aborted) throw Object.assign(new Error("aborted"), { name: "AbortError" });
 	const engine = subagentEngine(opts.role, opts.engine);
 	let turns = 0;
+	let writeUp: "unused" | "due" | "used" = "unused";
 	// Debug recorder (owner, 2026-10-04): raw provider events per job run.
 	const providerEvents = opts.chatId && opts.role ? providerEventObserver(opts.chatId, `job:${opts.role}`) : undefined;
 	const sessionId = randomUUID();
@@ -106,9 +118,23 @@ export async function runSubagent(tools: AgentTool<any, any>[], opts: SubagentRu
 		// exits before the steering poll, exactly the old boolean-true).
 		finishTurn: (turn) => {
 			turns++;
-			return turns >= opts.maxTurns || opts.shouldStop?.(turn.message, turn.toolResults) === true
-				? { action: "end" }
-				: undefined;
+			if (writeUp !== "unused" || opts.shouldStop?.(turn.message, turn.toolResults) === true) return { action: "end" };
+			const calledTools = turn.toolResults.length > 0;
+			// Text beside a tool call is narration, not the deliverable.
+			const unfinished = calledTools ? turns >= opts.maxTurns : !messageText(turn.message).trim();
+			if (opts.finalWriteUp !== undefined && unfinished) {
+				writeUp = "due";
+				return { action: "continue" };
+			}
+			return turns >= opts.maxTurns ? { action: "end" } : undefined;
+		},
+		prepareNextTurnWithContext: (turn) => {
+			if (writeUp !== "due" || opts.finalWriteUp === undefined) return undefined;
+			writeUp = "used";
+			return {
+				context: { ...turn.context, tools: [] },
+				messages: [{ role: "user", content: opts.finalWriteUp, timestamp: Date.now() }],
+			};
 		},
 	});
 
@@ -179,11 +205,6 @@ export async function runSubagent(tools: AgentTool<any, any>[], opts: SubagentRu
 		.slice(before);
 	const assistants = newMessages.filter((m) => (m as { role?: string }).role === "assistant") as AssistantMessage[];
 	const last = assistants[assistants.length - 1];
-	const text = last
-		? last.content
-				.filter((c): c is { type: "text"; text: string } => c.type === "text")
-				.map((c) => c.text)
-				.join("")
-		: "";
+	const text = last ? messageText(last) : "";
 	return { newMessages, text };
 }
