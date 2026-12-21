@@ -709,6 +709,34 @@ describe("research runner (async protocol §3)", () => {
 		assert.deepEqual(((steer.details as { result: ResearchResult }).result).sources, []);
 	});
 
+	it("research that never writes a brief fails and keeps the pages it opened", async () => {
+		const chat = chatStore.createChat("Test: research without a brief");
+		trackChat(chat.id);
+		chatStore.saveMessages(chat.id, nativeToolMessages("hi", "research", "call-nobrief", RESEARCH_INPUT));
+		const job = jobStore.createJob({ kind: "research", chatId: chat.id, toolCallId: "call-nobrief" });
+		trackJob(job.id);
+		const delivery = fakeDeliver();
+		const runner = createJobRunner({ chatStore, jobStore, deliver: delivery.deliver });
+		safeFetchOverride.current = (async () =>
+			new Response("Page content", { headers: { "content-type": "text/plain" } })) as typeof fetch;
+		researchModelOverride.current = fauxEngine([
+			fauxAssistantMessage([fauxToolCall("web_fetch", { url: "https://example.com/a" }, { id: "nb1" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage([]),
+			fauxAssistantMessage([]),
+		]);
+		try {
+			await runner.runJob(job.id);
+		} finally {
+			researchModelOverride.current = undefined;
+			safeFetchOverride.current = undefined;
+		}
+		const failed = jobStore.getJob(job.id)!;
+		assert.equal(failed.status, "error", "opened pages do not make a failure look finished");
+		assert.equal(failed.error, "the researcher produced no text");
+		assert.deepEqual((failed.result as ResearchResult).sources, [{ title: "example.com/a", url: "https://example.com/a" }]);
+		assert.match(delivery.steers[0]!.content, /flag the uncertainty/, "the teacher is told it failed");
+	});
+
 	it("runJob resolves the input from the transcript when dispatch-time input is absent (crash recovery)", async () => {
 		const chat = chatStore.createChat("Test: transcript input fallback");
 		trackChat(chat.id);
